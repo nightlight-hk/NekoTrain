@@ -1,0 +1,447 @@
+#!/usr/bin/env python3
+"""Colab remote training script for NekoChess NNUE (streamed live via local_train.py).
+
+Features:
+- GPU-aware defaults for A100/H100 (1..640), L4/G4 (1..320), T4 high-mem (1..160).
+- Full env-var override support for Phase 1 continuation chunks and Phase 2 specialization.
+- Optional checkpoint resume from /content/resume_ckpt.tar.gz.
+- Parallel Stockfish .binpack download with resume + b'BINP' magic check.
+- ANSI-clean live progress streamed to stdout AND written to /content/train.log.
+- Atomic /content/latest.neko + /content/latest_ckpt.tar.gz + /content/LATEST_SB
+  exports every SAVE_RATE superbatches so local_train.py backs them up safely over HTTP.
+- On exit 0: exports /content/final.neko + /content/final_ckpt.tar.gz + /content/DONE.
+"""
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import tarfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+WORK = Path("/content/work")
+BULLET_DIR = Path("/content/bullet")
+TRAINER_DIR = Path("/content/neko_trainer")
+DATA_DIR = Path("/content/data")
+CKPT_DIR = Path("/content/checkpoints")
+RESUME_MANIFEST = Path("/content/resume_manifest.json")
+RESUME_TAR = Path("/content/resume_ckpt.tar.gz")
+RESUME_DIR = Path("/content/resume_ckpt")
+BUNDLE = Path("/content/train_bundle.tar.gz")
+TRAIN_LOG = Path("/content/train.log")
+LATEST_SB_FILE = Path("/content/LATEST_SB")
+DONE_FILE = Path("/content/DONE")
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+CORE_DATASETS = [
+    (
+        "dfrc_n5000.binpack",
+        "https://huggingface.co/datasets/official-stockfish/master-binpacks/resolve/main/dfrc_n5000.binpack",
+        30_000_000_000,
+    ),
+    (
+        "test80.binpack",
+        "https://huggingface.co/datasets/official-stockfish/master-binpacks/resolve/main/test80-2022-08-aug-16tb7p.v6-dd.min.binpack",
+        9_000_000_000,
+    ),
+]
+LC0_T90_DATASET = (
+    "test90.binpack",
+    "https://huggingface.co/datasets/xushawn/t90-binpacks-raw/resolve/main/test90-2025-septonov-69gb6p.binpack",
+    30_000_000_000,
+)
+
+
+def strip_ansi(s: str) -> str:
+    return ANSI_RE.sub("", s)
+
+
+def utc_now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def env_opt(name: str, default=None):
+    v = os.environ.get(name, "").strip()
+    return v if v else default
+
+
+def run_step(cmd: str, label: str, env=None, cwd=None, interval: float = 10.0) -> str:
+    print(f"\n$ {cmd}", flush=True)
+    log_path = Path(f"/content/_setup_{label}.log")
+    t0 = time.time()
+    with log_path.open("wb") as lf:
+        proc = subprocess.Popen(cmd, shell=True, env=env, cwd=cwd, stdout=lf, stderr=subprocess.STDOUT)
+        while proc.poll() is None:
+            time.sleep(interval)
+            sz = log_path.stat().st_size if log_path.exists() else 0
+            print(f"[SETUP:{label}] elapsed={time.time() - t0:.0f}s log={sz:,}B", flush=True)
+    text = log_path.read_text(errors="replace")
+    if proc.returncode != 0:
+        print(text[-3000:], flush=True)
+        raise RuntimeError(f"Command failed (rc={proc.returncode}): {cmd}")
+    tail = "\n".join(text.splitlines()[-5:])
+    if tail:
+        print(tail, flush=True)
+    return text
+
+
+def download_one(item):
+    fname, url, min_bytes = item
+    dst = DATA_DIR / fname
+    tmp = DATA_DIR / f"{fname}.part"
+    if dst.exists() and dst.stat().st_size >= min_bytes:
+        with dst.open("rb") as f:
+            if f.read(4) == b"BINP":
+                return fname, dst.stat().st_size, "SKIP"
+    cmd = f"curl -sSL --fail --retry 5 --retry-delay 5 -C - -o '{tmp}' '{url}'"
+    r = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"Download failed for {fname} (rc={r.returncode}): {r.stderr[-500:]}")
+    tmp.rename(dst)
+    sz = dst.stat().st_size
+    if sz < min_bytes:
+        raise RuntimeError(f"{fname} too small: {sz:,} bytes < {min_bytes:,}")
+    with dst.open("rb") as f:
+        magic = f.read(4)
+    if magic != b"BINP":
+        raise RuntimeError(f"{fname} bad magic: {magic!r}")
+    return fname, sz, "OK"
+
+
+def download_datasets(datasets):
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+    with ThreadPoolExecutor(max_workers=len(datasets)) as ex:
+        futs = [ex.submit(download_one, item) for item in datasets]
+        while not all(f.done() for f in futs):
+            time.sleep(10)
+            parts = []
+            for fname, _, _ in datasets:
+                pf = DATA_DIR / fname
+                pp = DATA_DIR / f"{fname}.part"
+                sz = pf.stat().st_size if pf.exists() else (pp.stat().st_size if pp.exists() else 0)
+                parts.append(f"{fname}={sz / 1e9:.2f}GB")
+            print(f"[DL] {time.time() - t0:.0f}s " + " ".join(parts), flush=True)
+        results = [f.result() for f in futs]
+    print(f"[DL DONE] {time.time() - t0:.1f}s -> {results}", flush=True)
+
+
+def atomic_write_text(path: Path, text: str):
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def export_checkpoint(sb_dir: Path, sb: int, is_final: bool = False):
+    qbin = sb_dir / "quantised.bin"
+    if not qbin.exists():
+        print(f"[EXPORT WARN] Missing {qbin}", flush=True)
+        return
+    neko_dst = Path("/content/final.neko") if is_final else Path("/content/latest.neko")
+    neko_tmp = neko_dst.with_suffix(".neko.tmp")
+    r = subprocess.run(
+        ["python3", str(WORK / "export_neko.py"), str(qbin), str(neko_tmp)],
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode != 0:
+        print(f"[EXPORT WARN] sb={sb}: {r.stdout} {r.stderr}", flush=True)
+    else:
+        os.replace(neko_tmp, neko_dst)
+        print(f"[EXPORT] {r.stdout.strip()}", flush=True)
+
+    tgz_dst = Path("/content/final_ckpt.tar.gz") if is_final else Path("/content/latest_ckpt.tar.gz")
+    tgz_tmp = tgz_dst.with_suffix(".gz.tmp")
+    subprocess.run(
+        ["tar", "--exclude=raw.bin", "-czf", str(tgz_tmp), "-C", str(sb_dir.parent), sb_dir.name],
+        check=True,
+    )
+    os.replace(tgz_tmp, tgz_dst)
+    if not is_final:
+        atomic_write_text(LATEST_SB_FILE, str(sb))
+    print(f"[CKPT] Packed {tgz_dst} ({tgz_dst.stat().st_size / 1e6:.1f} MB) for sb={sb}", flush=True)
+
+
+def reassemble_and_verify_resume() -> str:
+    """Reassemble chunked resume upload (if manifest exists), verify SHA-256 & optimiser files."""
+    if RESUME_MANIFEST.exists():
+        manifest = json.loads(RESUME_MANIFEST.read_text(encoding="utf-8"))
+        parts = manifest["parts"]
+        expected_sha = manifest["sha256"]
+        expected_size = int(manifest["size"])
+        print(f"[RESUME] Reassembling {len(parts)} chunk(s) ({expected_size / 1e6:.1f} MB)...", flush=True)
+        sha = hashlib.sha256()
+        written = 0
+        with RESUME_TAR.open("wb") as out_f:
+            for pname in parts:
+                ppath = Path("/content") / pname
+                if not ppath.exists():
+                    raise RuntimeError(f"Missing resume chunk: {ppath}")
+                data = ppath.read_bytes()
+                out_f.write(data)
+                sha.update(data)
+                written += len(data)
+        if written != expected_size:
+            raise RuntimeError(f"Resume size mismatch: got {written:,}, expected {expected_size:,}")
+        got_sha = sha.hexdigest()
+        if got_sha != expected_sha:
+            raise RuntimeError(f"Resume SHA-256 mismatch: got {got_sha}, expected {expected_sha}")
+        for pname in parts:
+            (Path("/content") / pname).unlink(missing_ok=True)
+        RESUME_MANIFEST.unlink(missing_ok=True)
+        print(f"[RESUME] SHA-256 verified OK ({got_sha[:16]}...)", flush=True)
+
+    if not RESUME_TAR.exists():
+        return ""
+    if RESUME_DIR.exists():
+        shutil.rmtree(RESUME_DIR)
+    RESUME_DIR.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(RESUME_TAR, "r:gz") as tf:
+        tf.extractall(RESUME_DIR, filter="data")
+    opt_dir = None
+    for cand in RESUME_DIR.rglob("optimiser_state"):
+        if cand.is_dir():
+            opt_dir = cand
+            break
+    if opt_dir is None:
+        raise RuntimeError(f"No optimiser_state/ directory found inside {RESUME_TAR}")
+    for fname in ("weights.bin", "momentum.bin", "velocity.bin"):
+        fp = opt_dir / fname
+        if not fp.exists() or fp.stat().st_size <= 1_000_000:
+            sz = fp.stat().st_size if fp.exists() else 0
+            raise RuntimeError(f"Invalid resume file {fp} (size={sz:,} bytes; expected > 1,000,000)")
+    print(f"[RESUME] Verified checkpoint ready at {opt_dir.parent}", flush=True)
+    return str(opt_dir.parent)
+
+
+def main():
+    print("=== 1. HARDWARE PROBE ===", flush=True)
+    gpu_info = run_step("nvidia-smi --query-gpu=name,memory.total --format=csv,noheader", "gpu", interval=2.0).strip()
+    run_step("df -h /content && free -h && nproc", "sys", interval=2.0)
+    ncpu = os.cpu_count() or 4
+    print(f"GPU={gpu_info} | CPUs={ncpu}", flush=True)
+
+    print("\n=== 2. UNPACK BUNDLE & VERIFY RESUME (FAIL-FAST) ===", flush=True)
+    if not BUNDLE.exists():
+        raise FileNotFoundError(f"Missing {BUNDLE}")
+    if WORK.exists():
+        shutil.rmtree(WORK)
+    WORK.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(BUNDLE, "r:gz") as tf:
+        tf.extractall(WORK, filter="data")
+    resume_path = reassemble_and_verify_resume()
+
+    print("\n=== 3. RUST & BULLET BUILD ===", flush=True)
+    env = os.environ.copy()
+    cargo_bin = Path.home() / ".cargo" / "bin"
+    env["PATH"] = f"{cargo_bin}:{env.get('PATH', '')}"
+    if not (cargo_bin / "cargo").exists() and shutil.which("cargo") is None:
+        run_step(
+            "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal",
+            "rustup",
+            env=env,
+        )
+    if not BULLET_DIR.exists():
+        run_step(f"git clone --depth 1 https://github.com/jw1912/bullet.git {BULLET_DIR}", "clone", env=env)
+
+    (TRAINER_DIR / "src").mkdir(parents=True, exist_ok=True)
+    cargo_toml = """[package]
+name = "neko_trainer"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bullet_lib = { path = "/content/bullet/crates/bullet_lib", features = ["cuda"] }
+bullet-trainer = { path = "/content/bullet/crates/trainer", features = ["cuda"] }
+bulletformat = "1.8.0"
+sfbinpack = "0.6.4"
+"""
+    (TRAINER_DIR / "Cargo.toml").write_text(cargo_toml)
+    shutil.copy2(WORK / "train_neko.rs", TRAINER_DIR / "src" / "main.rs")
+    if Path("/usr/local/cuda").exists() and "CUDA_PATH" not in env:
+        env["CUDA_PATH"] = "/usr/local/cuda"
+    t_b0 = time.time()
+    run_step("cargo build --release", "cargo", env=env, cwd=TRAINER_DIR)
+    print(f"[BUILD] finished in {time.time() - t_b0:.1f}s", flush=True)
+
+    data_mix = env_opt("DATA_MIX", "phase1").lower()
+    use_t90 = data_mix in ("phase1_diverse", "phase2_diverse") or "test90" in data_mix
+    datasets = CORE_DATASETS + ([LC0_T90_DATASET] if use_t90 else [])
+
+    print("\n=== 4. PARALLEL BINPACK DOWNLOAD ===", flush=True)
+    download_datasets(datasets)
+    run_step("df -h /content", "df", interval=2.0)
+
+    print("\n=== 5. CONFIGURE TRAINING ===", flush=True)
+
+    gpu_upper = gpu_info.upper()
+    m_vram = re.search(r"(\d+)\s*MiB", gpu_info, re.IGNORECASE)
+    vram_mib = int(m_vram.group(1)) if m_vram else 0
+
+    if any(k in gpu_upper for k in ("A100", "H100", "RTX PRO")) or ("G4" in gpu_upper and vram_mib >= 40000):
+        def_start, def_end, def_final = 1, 640, 640
+        def_wdl_s, def_wdl_e = 0.25, 0.50
+    elif "L4" in gpu_upper or "G4" in gpu_upper:
+        def_start, def_end, def_final = 1, 320, 640
+        def_wdl_s, def_wdl_e = 0.25, 0.375
+    elif "T4" in gpu_upper:
+        if ncpu < 4:
+            raise RuntimeError(f"T4 VM has only {ncpu} vCPUs (< 4); refusing to run CPU-bottlenecked")
+        def_start, def_end, def_final = 1, 160, 640
+        def_wdl_s, def_wdl_e = 0.25, 0.3125
+    else:
+        raise RuntimeError(f"Unexpected GPU: {gpu_info}")
+
+    net_id = env_opt("NET_ID", "nekochess_phase1")
+    start_sb = int(env_opt("START_SB", def_start))
+    end_sb = int(env_opt("END_SB", def_end))
+    final_sb = int(env_opt("FINAL_SB", def_final))
+    init_lr = env_opt("INIT_LR", "0.001")
+    final_lr = env_opt("FINAL_LR", "0.0001")
+    wdl_start = env_opt("WDL_START", str(def_wdl_s))
+    wdl_end = env_opt("WDL_END", str(def_wdl_e))
+    save_rate = int(env_opt("SAVE_RATE", 20))
+    batch_size = env_opt("BATCH_SIZE", "16384")
+    batches_per_sb = env_opt("BATCHES_PER_SB", "6104")
+    if data_mix == "phase1_diverse":
+        data_specs = (
+            f"{DATA_DIR / 'dfrc_n5000.binpack'}:0.50,"
+            f"{DATA_DIR / 'test90.binpack'}:0.30,"
+            f"{DATA_DIR / 'test80.binpack'}:0.20"
+        )
+    elif data_mix == "phase2_diverse":
+        data_specs = (
+            f"{DATA_DIR / 'test90.binpack'}:0.45,"
+            f"{DATA_DIR / 'test80.binpack'}:0.35,"
+            f"{DATA_DIR / 'dfrc_n5000.binpack'}:0.20"
+        )
+    elif data_mix == "phase2":
+        data_specs = f"{DATA_DIR / 'dfrc_n5000.binpack'}:0.20,{DATA_DIR / 'test80.binpack'}:0.80"
+    elif ":" in data_mix:
+        data_specs = data_mix
+    else:
+        data_specs = f"{DATA_DIR / 'dfrc_n5000.binpack'}:0.75,{DATA_DIR / 'test80.binpack'}:0.25"
+
+    threads = max(4, min(12, ncpu))
+    buf_mb = 512
+
+    CKPT_DIR.mkdir(parents=True, exist_ok=True)
+    DONE_FILE.unlink(missing_ok=True)
+    LATEST_SB_FILE.unlink(missing_ok=True)
+
+    train_env = env.copy()
+    train_env.update({
+        "DATA_SPECS": data_specs,
+        "NET_ID": net_id,
+        "OUT_DIR": str(CKPT_DIR),
+        "BATCH_SIZE": str(batch_size),
+        "BATCHES_PER_SB": str(batches_per_sb),
+        "START_SB": str(start_sb),
+        "END_SB": str(end_sb),
+        "FINAL_SB": str(final_sb),
+        "INIT_LR": str(init_lr),
+        "FINAL_LR": str(final_lr),
+        "WDL_START": str(wdl_start),
+        "WDL_END": str(wdl_end),
+        "SAVE_RATE": str(save_rate),
+        "THREADS": str(threads),
+        "BUF_MB": str(buf_mb),
+        "EVAL_FENS": "1",
+    })
+    if resume_path:
+        train_env["RESUME_PATH"] = resume_path
+
+    print(
+        f"NET_ID={net_id} GPU={gpu_info} THREADS={threads} BUF_MB={buf_mb} "
+        f"SB={start_sb}..{end_sb}/{final_sb} LR={init_lr}->{final_lr} "
+        f"WDL={wdl_start}->{wdl_end} SAVE_RATE={save_rate} MIX={data_mix}",
+        flush=True,
+    )
+    if resume_path:
+        print(f"RESUME_PATH={resume_path}", flush=True)
+
+    print("\n=== 6. TRAINING ===", flush=True)
+    saved_re = re.compile(rf"Saved \[{re.escape(net_id)}-(\d+)\]")
+    exported_sbs = set()
+    last_hb = time.time()
+    last_prog = ""
+    buf = ""
+
+    with TRAIN_LOG.open("w", encoding="utf-8", buffering=1) as lf:
+        lf.write(f"[{utc_now()}] Starting neko_trainer {net_id} SB={start_sb}..{end_sb}/{final_sb}...\n")
+        proc = subprocess.Popen(
+            [str(TRAINER_DIR / "target/release/neko_trainer")],
+            env=train_env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
+        )
+        fd = proc.stdout.fileno()
+        os.set_blocking(fd, False)
+
+        while True:
+            try:
+                chunk = os.read(fd, 8192)
+            except BlockingIOError:
+                chunk = b""
+
+            if chunk:
+                buf += strip_ansi(chunk.decode("utf-8", errors="replace"))
+                parts = re.split(r"[\r\n]+", buf)
+                buf = parts[-1]
+                for ln in parts[:-1]:
+                    s = ln.strip()
+                    if not s:
+                        continue
+                    lf.write(f"[{utc_now()}] {s}\n")
+                    if "superbatch " in s and "[" in s:
+                        last_prog = s
+                    if any(k in s for k in [
+                        "Loaded ", "Training on ", "Net Name", "Batch Size",
+                        "Positions / Superbatch", "Start Superbatch", "End Superbatch",
+                        "WDL Scheduler", "LR Scheduler", "Threads", "LR dropped",
+                        "Estimated time remaining", "Saved [", "Total Training Time",
+                        "EVAL_CHECK|", "Resuming checkpoint", "Error", "panic", "FATAL",
+                    ]) or re.search(r"superbatch \d+\s*\|\s*time", s):
+                        print(s, flush=True)
+                        last_hb = time.time()
+
+                    m_saved = saved_re.search(s)
+                    if m_saved:
+                        sb_num = int(m_saved.group(1))
+                        if sb_num != end_sb and sb_num not in exported_sbs:
+                            exported_sbs.add(sb_num)
+                            export_checkpoint(CKPT_DIR / f"{net_id}-{sb_num}", sb_num, is_final=False)
+            else:
+                if proc.poll() is not None:
+                    if buf.strip():
+                        s = buf.strip()
+                        lf.write(f"[{utc_now()}] {s}\n")
+                        print(s, flush=True)
+                    break
+                time.sleep(0.5)
+
+            if (time.time() - last_hb) >= 30.0:
+                print(f"[PROGRESS] {last_prog or 'running...'}", flush=True)
+                last_hb = time.time()
+
+        rc = proc.wait()
+        lf.write(f"[{utc_now()}] neko_trainer exited rc={rc}\n")
+
+    if rc != 0:
+        atomic_write_text(DONE_FILE, f"FAILED rc={rc} {utc_now()}\n")
+        raise RuntimeError(f"neko_trainer failed with rc={rc}")
+
+    final_dir = CKPT_DIR / f"{net_id}-{end_sb}"
+    export_checkpoint(final_dir, end_sb, is_final=True)
+    atomic_write_text(DONE_FILE, f"SUCCESS sb={end_sb} {utc_now()}\n")
+    print(f"\n=== DONE: SUCCESS sb={end_sb} ===", flush=True)
+
+
+if __name__ == "__main__":
+    main()

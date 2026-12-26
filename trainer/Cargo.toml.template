@@ -1,0 +1,13 @@
+# Copy to <build_dir>/Cargo.toml alongside src/main.rs (copied from trainer/train_neko.rs)
+# and update the path dependencies to point to your clone of https://github.com/jw1912/bullet.
+
+[package]
+name = "neko_trainer"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bullet_lib = { path = "/path/to/bullet/crates/bullet_lib", features = ["cuda"] }
+bullet-trainer = { path = "/path/to/bullet/crates/trainer", features = ["cuda"] }
+bulletformat = "1.8.0"
+sfbinpack = "0.6.4"
