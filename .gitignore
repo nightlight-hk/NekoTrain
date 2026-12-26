@@ -1,0 +1,21 @@
+# Local working artifacts & datasets
+temp/
+checkpoints/
+data/
+target/
+__pycache__/
+*.pyc
+*.pyo
+
+# Large binaries & model weights
+*.neko
+*.binpack
+*.data
+*.tar.gz
+*.zip
+*.7z
+*.bin
+
+# OS / editor
+.DS_Store
+Thumbs.db
