@@ -417,7 +417,7 @@ impl DataReader<ChessBoard> for MixedDataLoader {
         let bucket_mask = (num_buckets - 1) as u64;
         let mean_per_bucket = buffer_size.div_ceil(num_buckets);
         let bucket_cap = mean_per_bucket + (mean_per_bucket / 16).max(256);
-        let make_buckets = || -> Vec<Vec<ChessBoard>> {
+        let make_buckets = move || -> Vec<Vec<ChessBoard>> {
             (0..num_buckets)
                 .map(|_| Vec::with_capacity(bucket_cap))
                 .collect()
