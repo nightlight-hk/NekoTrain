@@ -69,6 +69,144 @@ def env_opt(name: str, default=None):
     return v if v else default
 
 
+def sha256_file(path: Path, chunk_size: int = 8 * 1024 * 1024) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            buf = f.read(chunk_size)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest()
+
+
+def resolve_selfplay_url() -> str | None:
+    url = env_opt("SELFPLAY_URL")
+    if url:
+        return url
+    gid = env_opt("SELFPLAY_GDRIVE_ID")
+    if gid:
+        return f"https://drive.usercontent.google.com/download?id={gid}&export=download&confirm=t"
+    return None
+
+
+def detect_selfplay_format(url: str) -> str:
+    explicit = env_opt("SELFPLAY_FORMAT", "").lower()
+    if explicit in ("zst", "gz", "raw"):
+        return explicit
+    if explicit:
+        raise ValueError(f"Unsupported SELFPLAY_FORMAT={explicit!r} (expected zst, gz, or raw)")
+    lower = url.lower()
+    if ".zst" in lower:
+        return "zst"
+    if ".gz" in lower:
+        return "gz"
+    if env_opt("SELFPLAY_GDRIVE_ID"):
+        return "zst"
+    return "raw"
+
+
+def verify_magic_and_size(path: Path, fmt: str, min_bytes: int):
+    sz = path.stat().st_size
+    if sz < min_bytes:
+        raise RuntimeError(f"{path.name} too small: {sz:,} bytes < {min_bytes:,}")
+    if fmt == "zst":
+        with path.open("rb") as f:
+            magic = f.read(4)
+        if magic != b"\x28\xb5\x2f\xfd":
+            raise RuntimeError(f"{path.name} bad zstd magic: {magic!r}")
+    elif fmt == "gz":
+        with path.open("rb") as f:
+            magic = f.read(2)
+        if magic != b"\x1f\x8b":
+            raise RuntimeError(f"{path.name} bad gzip magic: {magic!r}")
+
+
+def verify_selfplay_data(path: Path, expected_sha256: str | None = None) -> int:
+    sz = path.stat().st_size
+    if sz <= 0 or sz % 32 != 0:
+        raise RuntimeError(f"Invalid selfplay .data file {path}: size={sz:,} (must be > 0 and divisible by 32)")
+    if expected_sha256:
+        got = sha256_file(path)
+        if got.lower() != expected_sha256.lower():
+            raise RuntimeError(f"Selfplay raw SHA-256 mismatch: got {got}, expected {expected_sha256}")
+    return sz // 32
+
+
+def check_free_disk_gib(target: Path, min_gib: float):
+    free_bytes = shutil.disk_usage(target).free
+    free_gib = free_bytes / (1024 ** 3)
+    print(f"[DISK] {target} free={free_gib:.2f} GiB (required >= {min_gib:.1f} GiB)", flush=True)
+    if free_gib < min_gib:
+        raise RuntimeError(f"Insufficient disk space on {target}: {free_gib:.2f} GiB < {min_gib:.1f} GiB required")
+
+
+def prepare_selfplay_dataset(url: str) -> Path:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    final_data = DATA_DIR / "selfplay.data"
+    raw_sha = env_opt("SELFPLAY_RAW_SHA256")
+    comp_sha = env_opt("SELFPLAY_SHA256")
+    min_bytes = int(env_opt("SELFPLAY_MIN_BYTES", "1000000"))
+
+    if final_data.exists() and final_data.stat().st_size > 0 and final_data.stat().st_size % 32 == 0:
+        if not raw_sha or sha256_file(final_data).lower() == raw_sha.lower():
+            recs = final_data.stat().st_size // 32
+            print(f"[SP-DL] SKIP existing {final_data} ({recs:,} records, {final_data.stat().st_size / 1e9:.2f} GB)", flush=True)
+            return final_data
+        print(f"[SP-DL] Existing {final_data} failed SHA-256 check; re-downloading...", flush=True)
+
+    fmt = detect_selfplay_format(url)
+    ext = {"zst": ".zst", "gz": ".gz", "raw": ""}[fmt]
+    part_path = DATA_DIR / f"selfplay.data{ext}.part"
+    dl_path = DATA_DIR / f"selfplay.data{ext}"
+    tmp_data = DATA_DIR / "selfplay.data.tmp"
+
+    t0 = time.time()
+    print(f"[SP-DL] Downloading self-play ({fmt}) from {url}...", flush=True)
+    cmd = ["curl", "-sSL", "--fail", "--retry", "5", "--retry-delay", "5", "-C", "-", "-o", str(part_path), url]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    while proc.poll() is None:
+        time.sleep(10)
+        sz = part_path.stat().st_size if part_path.exists() else 0
+        print(f"[SP-DL] {time.time() - t0:.0f}s downloaded={sz / 1e9:.2f}GB", flush=True)
+    _, stderr = proc.communicate()
+    if proc.returncode != 0:
+        raise RuntimeError(f"Selfplay download failed (rc={proc.returncode}): {stderr[-500:]}")
+
+    os.replace(part_path, dl_path)
+    verify_magic_and_size(dl_path, fmt, min_bytes)
+    if comp_sha:
+        print("[SP-DL] Verifying downloaded SHA-256...", flush=True)
+        got_sha = sha256_file(dl_path)
+        if got_sha.lower() != comp_sha.lower():
+            raise RuntimeError(f"Selfplay SHA-256 mismatch: got {got_sha}, expected {comp_sha}")
+        print(f"[SP-DL] Download SHA-256 verified OK ({got_sha[:16]}...)", flush=True)
+
+    tmp_data.unlink(missing_ok=True)
+    if fmt == "zst":
+        if shutil.which("zstd") is None:
+            run_step("apt-get update -qq && apt-get install -y -qq zstd", "zstd_install", interval=5.0)
+        print(f"[SP-DL] Decompressing {dl_path.name} -> {tmp_data.name} (removing archive)...", flush=True)
+        subprocess.run(["zstd", "-d", "-f", "--rm", str(dl_path), "-o", str(tmp_data)], check=True)
+    elif fmt == "gz":
+        print(f"[SP-DL] Decompressing {dl_path.name} -> {tmp_data.name}...", flush=True)
+        with tmp_data.open("wb") as out_f:
+            subprocess.run(["gzip", "-dc", str(dl_path)], stdout=out_f, check=True)
+        dl_path.unlink(missing_ok=True)
+    else:
+        os.replace(dl_path, tmp_data)
+
+    print("[SP-DL] Verifying extracted selfplay.data...", flush=True)
+    recs = verify_selfplay_data(tmp_data, raw_sha)
+    os.replace(tmp_data, final_data)
+    print(
+        f"[SP-DL DONE] {time.time() - t0:.1f}s -> {final_data} "
+        f"({final_data.stat().st_size:,} B, {recs:,} records)",
+        flush=True,
+    )
+    return final_data
+
+
 def run_step(cmd: str, label: str, env=None, cwd=None, interval: float = 10.0) -> str:
     print(f"\n$ {cmd}", flush=True)
     log_path = Path(f"/content/_setup_{label}.log")
@@ -270,10 +408,37 @@ sfbinpack = "0.6.4"
 
     data_mix = env_opt("DATA_MIX", "phase1").lower()
     use_t90 = data_mix in ("phase1_diverse", "phase2_diverse") or "test90" in data_mix
-    datasets = CORE_DATASETS + ([LC0_T90_DATASET] if use_t90 else [])
+    is_phase3 = data_mix.startswith("phase3") or "selfplay.data" in data_mix
+    sp_url = resolve_selfplay_url()
+    existing_sp = DATA_DIR / "selfplay.data"
 
-    print("\n=== 4. PARALLEL BINPACK DOWNLOAD ===", flush=True)
-    download_datasets(datasets)
+    if is_phase3 and not sp_url and not existing_sp.exists():
+        raise RuntimeError(
+            f"DATA_MIX={data_mix!r} requires SELFPLAY_GDRIVE_ID, SELFPLAY_URL, or existing {existing_sp}"
+        )
+
+    if data_mix == "phase3_selfplay_only":
+        datasets = []
+    else:
+        datasets = CORE_DATASETS + ([LC0_T90_DATASET] if use_t90 else [])
+
+    print("\n=== 4. DATASET STAGING (NVMe) ===", flush=True)
+    if is_phase3 and datasets:
+        check_free_disk_gib(Path("/content"), 62.0)
+    elif datasets:
+        check_free_disk_gib(Path("/content"), 52.0)
+    elif is_phase3:
+        check_free_disk_gib(Path("/content"), 20.0)
+
+    if is_phase3:
+        if sp_url:
+            prepare_selfplay_dataset(sp_url)
+        else:
+            recs = verify_selfplay_data(existing_sp, env_opt("SELFPLAY_RAW_SHA256"))
+            print(f"[SP-DL] Using existing {existing_sp} ({recs:,} records)", flush=True)
+
+    if datasets:
+        download_datasets(datasets)
     run_step("df -h /content", "df", interval=2.0)
 
     print("\n=== 5. CONFIGURE TRAINING ===", flush=True)
@@ -307,7 +472,15 @@ sfbinpack = "0.6.4"
     save_rate = int(env_opt("SAVE_RATE", 20))
     batch_size = env_opt("BATCH_SIZE", "16384")
     batches_per_sb = env_opt("BATCHES_PER_SB", "6104")
-    if data_mix == "phase1_diverse":
+    if data_mix == "phase3":
+        data_specs = (
+            f"{DATA_DIR / 'selfplay.data'}:0.55,"
+            f"{DATA_DIR / 'test80.binpack'}:0.35,"
+            f"{DATA_DIR / 'dfrc_n5000.binpack'}:0.10"
+        )
+    elif data_mix == "phase3_selfplay_only":
+        data_specs = f"{DATA_DIR / 'selfplay.data'}:1.0"
+    elif data_mix == "phase1_diverse":
         data_specs = (
             f"{DATA_DIR / 'dfrc_n5000.binpack'}:0.50,"
             f"{DATA_DIR / 'test90.binpack'}:0.30,"

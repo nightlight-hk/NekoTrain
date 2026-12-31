@@ -357,6 +357,12 @@ def build_env_flags(args) -> list[str]:
         (args.wdl_end, "WDL_END"),
         (args.init_lr, "INIT_LR"),
         (args.final_lr, "FINAL_LR"),
+        (args.selfplay_gdrive_id, "SELFPLAY_GDRIVE_ID"),
+        (args.selfplay_url, "SELFPLAY_URL"),
+        (args.selfplay_format, "SELFPLAY_FORMAT"),
+        (args.selfplay_min_bytes, "SELFPLAY_MIN_BYTES"),
+        (args.selfplay_sha256, "SELFPLAY_SHA256"),
+        (args.selfplay_raw_sha256, "SELFPLAY_RAW_SHA256"),
     ]:
         if flag is not None:
             pairs.append((key, str(flag)))
@@ -372,7 +378,13 @@ def parse_args():
     ap.add_argument("--gpu", default="auto", help="auto (L4->A100->T4-hm), L4, A100, or T4-hm")
     ap.add_argument("--net-id", default="nekochess_phase1")
     ap.add_argument("--data-mix", default="phase1",
-                    help="phase1 (75 DFRC/25 T80, recommended), phase2 (20 DFRC/80 T80), experimental phase1_diverse/phase2_diverse, or custom DATA_SPECS")
+                    help="phase1 (75 DFRC/25 T80), phase2 (20 DFRC/80 T80), phase3 (55 selfplay/35 T80/10 DFRC), phase3_selfplay_only, experimental phase1_diverse/phase2_diverse, or custom DATA_SPECS")
+    ap.add_argument("--selfplay-gdrive-id", default=None, help="Google Drive file ID for self-play .data/.zst/.gz")
+    ap.add_argument("--selfplay-url", default=None, help="Direct HTTP(S) URL for self-play .data/.zst/.gz")
+    ap.add_argument("--selfplay-format", default=None, choices=["zst", "gz", "raw"], help="Override self-play archive format")
+    ap.add_argument("--selfplay-min-bytes", type=int, default=None, help="Minimum expected downloaded self-play bytes")
+    ap.add_argument("--selfplay-sha256", default=None, help="Expected SHA-256 of downloaded self-play file")
+    ap.add_argument("--selfplay-raw-sha256", default=None, help="Expected SHA-256 of uncompressed selfplay.data")
     ap.add_argument("--start-sb", type=int, default=None)
     ap.add_argument("--end-sb", type=int, default=None)
     ap.add_argument("--final-sb", type=int, default=None)
@@ -405,6 +417,9 @@ def main():
     print(f"  Resume   : {args.resume or 'None (fresh)'}")
     print(f"  Out dir  : {args.out_dir}")
     print(f"  Remote   : {REMOTE_SCRIPT}")
+    if args.selfplay_gdrive_id or args.selfplay_url:
+        src_desc = f"gdrive:{args.selfplay_gdrive_id}" if args.selfplay_gdrive_id else args.selfplay_url
+        print(f"  Selfplay : {src_desc} (fmt={args.selfplay_format or 'auto'}, min={args.selfplay_min_bytes or 'default'})")
 
     if args.dry_run:
         print("[DRY RUN] Verified cleanly — exiting without touching Colab.")
