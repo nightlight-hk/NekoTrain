@@ -106,6 +106,32 @@ class TestPhase3Scripts(unittest.TestCase):
             self.assertNotIn("&", kv)
             self.assertNotIn(" ", kv)
 
+    def test_phase3_bt6_mix_config(self):
+        self.assertEqual(len(colab_train.BT6_DATASETS), 5)
+        for name, url, min_bytes in colab_train.BT6_DATASETS:
+            self.assertTrue(name.endswith(".binpack"))
+            self.assertTrue(url.startswith("https://huggingface.co/datasets/"))
+            self.assertGreater(min_bytes, 7_000_000_000)
+
+        datasets, specs, is_phase3, min_disk = colab_train.get_mix_config("phase3_bt6")
+        self.assertTrue(is_phase3)
+        self.assertEqual(len(datasets), 5)
+        self.assertGreaterEqual(min_disk, 58.0)
+        weights = [float(item.rsplit(":", 1)[1]) for item in specs.split(",")]
+        self.assertAlmostEqual(sum(weights), 1.0, places=6)
+        self.assertIn("bt6_2024_01.binpack:0.20", specs)
+        self.assertIn("wrongIsRight.binpack:0.15", specs)
+        self.assertIn("selfplay.data:0.10", specs)
+
+        argv = [
+            "local_train.py",
+            "--net-id", "nekochess_phase3_bt6",
+            "--data-mix", "phase3_bt6",
+        ]
+        with mock.patch.object(sys, "argv", argv):
+            args = local_train.parse_args()
+        self.assertIn("DATA_MIX=phase3_bt6", local_train.build_env_flags(args))
+
 
 if __name__ == "__main__":
     unittest.main()

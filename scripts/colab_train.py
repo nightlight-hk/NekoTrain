@@ -54,6 +54,84 @@ LC0_T90_DATASET = (
     "https://huggingface.co/datasets/xushawn/t90-binpacks-raw/resolve/main/test90-2025-septonov-69gb6p.binpack",
     30_000_000_000,
 )
+BT6_DATASETS = [
+    (
+        "bt6_2024_01.binpack",
+        "https://huggingface.co/datasets/xushawn/train-binpacks-bt6/resolve/main/test80-2024-01-jan-2tb7p.min-v2.v6.relabel-BT6-1024x24x32h-swa-7000000.binpack",
+        8_900_000_000,
+    ),
+    (
+        "bt6_2024_02.binpack",
+        "https://huggingface.co/datasets/xushawn/train-binpacks-bt6/resolve/main/test80-2024-02-feb-2tb7p.min-v2.v6.relabel-BT6-1024x24x32h-swa-7000000.binpack",
+        8_000_000_000,
+    ),
+    (
+        "bt6_2023_12.binpack",
+        "https://huggingface.co/datasets/xushawn/train-binpacks-bt6/resolve/main/test80-2023-12-dec-2tb7p.min-v2.v6.relabel-BT6-1024x24x32h-swa-7000000.binpack",
+        7_700_000_000,
+    ),
+    (
+        "wrongIsRight.binpack",
+        "https://huggingface.co/datasets/official-stockfish/master-binpacks/resolve/main/wrongIsRight_nodes5000pv2.binpack",
+        7_300_000_000,
+    ),
+    (
+        "test80.binpack",
+        "https://huggingface.co/datasets/official-stockfish/master-binpacks/resolve/main/test80-2022-08-aug-16tb7p.v6-dd.min.binpack",
+        10_700_000_000,
+    ),
+]
+
+
+def get_mix_config(data_mix: str):
+    """Return (datasets, data_specs_str, is_phase3, min_disk_gib) for a named mix."""
+    mix = data_mix.lower()
+    use_t90 = mix in ("phase1_diverse", "phase2_diverse") or "test90" in mix
+    is_phase3 = mix.startswith("phase3") or "selfplay.data" in mix
+
+    if mix == "phase3_bt6":
+        datasets = BT6_DATASETS
+        specs = (
+            f"{DATA_DIR / 'bt6_2024_01.binpack'}:0.20,"
+            f"{DATA_DIR / 'bt6_2024_02.binpack'}:0.20,"
+            f"{DATA_DIR / 'bt6_2023_12.binpack'}:0.20,"
+            f"{DATA_DIR / 'wrongIsRight.binpack'}:0.15,"
+            f"{DATA_DIR / 'test80.binpack'}:0.15,"
+            f"{DATA_DIR / 'selfplay.data'}:0.10"
+        )
+        return datasets, specs, True, 58.0
+    if mix == "phase3":
+        specs = (
+            f"{DATA_DIR / 'selfplay.data'}:0.55,"
+            f"{DATA_DIR / 'test80.binpack'}:0.35,"
+            f"{DATA_DIR / 'dfrc_n5000.binpack'}:0.10"
+        )
+        return CORE_DATASETS, specs, True, 62.0
+    if mix == "phase3_selfplay_only":
+        return [], f"{DATA_DIR / 'selfplay.data'}:1.0", True, 20.0
+    if mix == "phase1_diverse":
+        specs = (
+            f"{DATA_DIR / 'dfrc_n5000.binpack'}:0.50,"
+            f"{DATA_DIR / 'test90.binpack'}:0.30,"
+            f"{DATA_DIR / 'test80.binpack'}:0.20"
+        )
+        return CORE_DATASETS + [LC0_T90_DATASET], specs, False, 52.0
+    if mix == "phase2_diverse":
+        specs = (
+            f"{DATA_DIR / 'test90.binpack'}:0.45,"
+            f"{DATA_DIR / 'test80.binpack'}:0.35,"
+            f"{DATA_DIR / 'dfrc_n5000.binpack'}:0.20"
+        )
+        return CORE_DATASETS + [LC0_T90_DATASET], specs, False, 52.0
+    if mix == "phase2":
+        specs = f"{DATA_DIR / 'dfrc_n5000.binpack'}:0.20,{DATA_DIR / 'test80.binpack'}:0.80"
+        return CORE_DATASETS, specs, False, 52.0
+    if ":" in data_mix:
+        datasets = CORE_DATASETS + ([LC0_T90_DATASET] if use_t90 else [])
+        min_disk = 62.0 if is_phase3 else 52.0
+        return datasets, data_mix, is_phase3, min_disk
+    specs = f"{DATA_DIR / 'dfrc_n5000.binpack'}:0.75,{DATA_DIR / 'test80.binpack'}:0.25"
+    return CORE_DATASETS, specs, False, 52.0
 
 
 def strip_ansi(s: str) -> str:
@@ -253,7 +331,7 @@ def download_one(item):
 def download_datasets(datasets):
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
-    with ThreadPoolExecutor(max_workers=len(datasets)) as ex:
+    with ThreadPoolExecutor(max_workers=min(4, len(datasets))) as ex:
         futs = [ex.submit(download_one, item) for item in datasets]
         while not all(f.done() for f in futs):
             time.sleep(10)
@@ -406,9 +484,8 @@ sfbinpack = "0.6.4"
     run_step("cargo build --release", "cargo", env=env, cwd=TRAINER_DIR)
     print(f"[BUILD] finished in {time.time() - t_b0:.1f}s", flush=True)
 
-    data_mix = env_opt("DATA_MIX", "phase1").lower()
-    use_t90 = data_mix in ("phase1_diverse", "phase2_diverse") or "test90" in data_mix
-    is_phase3 = data_mix.startswith("phase3") or "selfplay.data" in data_mix
+    data_mix = env_opt("DATA_MIX", "phase1")
+    datasets, data_specs, is_phase3, min_disk_gib = get_mix_config(data_mix)
     sp_url = resolve_selfplay_url()
     existing_sp = DATA_DIR / "selfplay.data"
 
@@ -417,18 +494,8 @@ sfbinpack = "0.6.4"
             f"DATA_MIX={data_mix!r} requires SELFPLAY_GDRIVE_ID, SELFPLAY_URL, or existing {existing_sp}"
         )
 
-    if data_mix == "phase3_selfplay_only":
-        datasets = []
-    else:
-        datasets = CORE_DATASETS + ([LC0_T90_DATASET] if use_t90 else [])
-
     print("\n=== 4. DATASET STAGING (NVMe) ===", flush=True)
-    if is_phase3 and datasets:
-        check_free_disk_gib(Path("/content"), 62.0)
-    elif datasets:
-        check_free_disk_gib(Path("/content"), 52.0)
-    elif is_phase3:
-        check_free_disk_gib(Path("/content"), 20.0)
+    check_free_disk_gib(Path("/content"), min_disk_gib)
 
     if is_phase3:
         if sp_url:
@@ -472,32 +539,6 @@ sfbinpack = "0.6.4"
     save_rate = int(env_opt("SAVE_RATE", 20))
     batch_size = env_opt("BATCH_SIZE", "16384")
     batches_per_sb = env_opt("BATCHES_PER_SB", "6104")
-    if data_mix == "phase3":
-        data_specs = (
-            f"{DATA_DIR / 'selfplay.data'}:0.55,"
-            f"{DATA_DIR / 'test80.binpack'}:0.35,"
-            f"{DATA_DIR / 'dfrc_n5000.binpack'}:0.10"
-        )
-    elif data_mix == "phase3_selfplay_only":
-        data_specs = f"{DATA_DIR / 'selfplay.data'}:1.0"
-    elif data_mix == "phase1_diverse":
-        data_specs = (
-            f"{DATA_DIR / 'dfrc_n5000.binpack'}:0.50,"
-            f"{DATA_DIR / 'test90.binpack'}:0.30,"
-            f"{DATA_DIR / 'test80.binpack'}:0.20"
-        )
-    elif data_mix == "phase2_diverse":
-        data_specs = (
-            f"{DATA_DIR / 'test90.binpack'}:0.45,"
-            f"{DATA_DIR / 'test80.binpack'}:0.35,"
-            f"{DATA_DIR / 'dfrc_n5000.binpack'}:0.20"
-        )
-    elif data_mix == "phase2":
-        data_specs = f"{DATA_DIR / 'dfrc_n5000.binpack'}:0.20,{DATA_DIR / 'test80.binpack'}:0.80"
-    elif ":" in data_mix:
-        data_specs = data_mix
-    else:
-        data_specs = f"{DATA_DIR / 'dfrc_n5000.binpack'}:0.75,{DATA_DIR / 'test80.binpack'}:0.25"
 
     threads = max(4, min(12, ncpu))
     buf_mb = 512

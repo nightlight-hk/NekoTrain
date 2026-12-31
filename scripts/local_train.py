@@ -378,7 +378,7 @@ def parse_args():
     ap.add_argument("--gpu", default="auto", help="auto (L4->A100->T4-hm), L4, A100, or T4-hm")
     ap.add_argument("--net-id", default="nekochess_phase1")
     ap.add_argument("--data-mix", default="phase1",
-                    help="phase1 (75 DFRC/25 T80), phase2 (20 DFRC/80 T80), phase3 (55 selfplay/35 T80/10 DFRC), phase3_selfplay_only, experimental phase1_diverse/phase2_diverse, or custom DATA_SPECS")
+                    help="phase1 (75 DFRC/25 T80), phase2 (20 DFRC/80 T80), phase3_bt6 (60 BT6/15 wrongIsRight/15 T80/10 selfplay), phase3 (55 selfplay/35 T80/10 DFRC), phase3_selfplay_only, experimental phase1_diverse/phase2_diverse, or custom DATA_SPECS")
     ap.add_argument("--selfplay-gdrive-id", default=None, help="Google Drive file ID for self-play .data/.zst/.gz")
     ap.add_argument("--selfplay-url", default=None, help="Direct HTTP(S) URL for self-play .data/.zst/.gz")
     ap.add_argument("--selfplay-format", default=None, choices=["zst", "gz", "raw"], help="Override self-play archive format")
