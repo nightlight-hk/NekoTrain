@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Local runner for NekoChess NNUE training on Google Colab (Windows/Linux/macOS).
 
-Keeps the Colab client WebSocket alive in your terminal so Colab's idle reaper
-never kills the VM mid-training, automatically syncs checkpoints locally every
-SAVE_RATE superbatches, recovers automatically to HTTP polling if a transient
-WebSocket disconnect occurs, and ALWAYS stops the Colab VM on exit (success,
-error, or Ctrl+C).
+Launches colab_train.py detached in the background on the VM so the Jupyter
+kernel stays idle, then streams /content/runner.log through a rotating,
+auto-reconnecting WebSocket log tailer (5-minute clean slices + HTTP tail_gen
+handoff). A transient WebSocket drop never leaves the VM orphaned to Colab's
+disconnect reaper. Automatically syncs checkpoints locally every SAVE_RATE
+superbatches, and ALWAYS stops the Colab VM on exit (success, error, or Ctrl+C).
 
 Usage:
   python scripts/local_train.py
@@ -269,46 +270,313 @@ def sync_latest_checkpoint(session: str, net_id: str, out_dir: Path, last_synced
         tmp_sb.unlink(missing_ok=True)
 
 
-def http_poll_until_done(session: str, net_id: str, out_dir: Path, last_synced: list[int]) -> bool:
-    print("\n[RECOVERY] WebSocket disconnected — switching to HTTP polling (keeps session alive)...", flush=True)
-    tmp_done = out_dir / "_done.txt"
-    tmp_log = out_dir / "_train_poll.log"
-    last_line = ""
-    while True:
-        time.sleep(60)
+def build_detached_launch_script() -> str:
+    """Return a remote Python script that spawns colab_train.py detached and exits immediately."""
+    return """import os
+import subprocess
+import sys
+from pathlib import Path
+
+for p in ("/content/DONE", "/content/LATEST_SB", "/content/runner.log", "/content/runner.pid", "/content/tail_gen"):
+    Path(p).unlink(missing_ok=True)
+
+log_f = open("/content/runner.log", "wb")
+proc = subprocess.Popen(
+    [sys.executable, "-u", "/content/colab_train.py"],
+    stdin=subprocess.DEVNULL,
+    stdout=log_f,
+    stderr=subprocess.STDOUT,
+    start_new_session=True,
+    close_fds=True,
+)
+Path("/content/runner.pid").write_text(str(proc.pid), encoding="utf-8")
+log_f.close()
+print(f"LAUNCHED_PID={proc.pid}", flush=True)
+"""
+
+
+def build_tail_script() -> str:
+    """Return a self-contained remote Python script that tails runner.log with byte-offset resume."""
+    return """import os
+import sys
+import time
+from pathlib import Path
+
+log_path = Path(os.environ.get("NEKO_LOG_PATH", "/content/runner.log"))
+done_path = Path(os.environ.get("NEKO_DONE_PATH", "/content/DONE"))
+pid_path = Path(os.environ.get("NEKO_PID_PATH", "/content/runner.pid"))
+gen_path = Path(os.environ.get("NEKO_GEN_PATH", "/content/tail_gen"))
+
+offset = int(os.environ.get("NEKO_TAIL_OFFSET", "0"))
+my_gen = int(os.environ.get("NEKO_TAIL_GEN", "1"))
+slice_sec = float(os.environ.get("NEKO_TAIL_SLICE_SEC", "300"))
+ping_interval = float(os.environ.get("NEKO_TAIL_PING_SEC", "25"))
+
+
+def pid_alive() -> bool:
+    if not pid_path.exists():
+        return True
+    try:
+        pid = int(pid_path.read_text(encoding="utf-8").strip())
+    except Exception:
+        return True
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False
+        code = ctypes.c_ulong()
+        ok = ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+        ctypes.windll.kernel32.CloseHandle(handle)
+        return bool(ok) and code.value == STILL_ACTIVE
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    stat_file = Path(f"/proc/{pid}/stat")
+    if stat_file.exists():
         try:
-            sr = run_colab(["sessions"], timeout=25)
-            if f"[{session}]" not in sr.stdout:
-                print(f"[RECOVERY] Session '{session}' is no longer active on server!", flush=True)
+            content = stat_file.read_text(encoding="utf-8", errors="ignore")
+            rp = content.rfind(")")
+            if rp != -1 and content[rp + 2 : rp + 3] == "Z":
                 return False
-        except Exception as e:
-            print(f"[RECOVERY WARN] sessions check failed: {e}", flush=True)
-
-        # Check DONE file
-        try:
-            rd = run_colab(["download", "-s", session, "/content/DONE", str(tmp_done)], timeout=30)
-            if rd.returncode == 0 and tmp_done.exists():
-                status = tmp_done.read_text(encoding="utf-8").strip()
-                print(f"[RECOVERY] Remote DONE: {status}", flush=True)
-                tmp_done.unlink(missing_ok=True)
-                return status.startswith("SUCCESS")
         except Exception:
             pass
+    return True
 
-        # Tail train.log to show progress and keep proxy warm
-        try:
-            rl = run_colab(["download", "-s", session, "/content/train.log", str(tmp_log)], timeout=45)
-            if rl.returncode == 0 and tmp_log.exists():
-                lines = [l.strip() for l in tmp_log.read_text(errors="replace").splitlines() if l.strip()]
-                if lines and lines[-1] != last_line:
-                    last_line = lines[-1]
-                    print(f"[POLL] {last_line}", flush=True)
-        except Exception:
-            pass
-        finally:
-            tmp_log.unlink(missing_ok=True)
 
-        sync_latest_checkpoint(session, net_id, out_dir, last_synced)
+def superseded() -> bool:
+    if not gen_path.exists():
+        return False
+    try:
+        return int(gen_path.read_text(encoding="utf-8").strip()) > my_gen
+    except Exception:
+        return False
+
+
+def drain_lines(fp, include_partial: bool = False):
+    chunks = []
+    pos = fp.tell()
+    while True:
+        raw = fp.readline()
+        if not raw:
+            break
+        if not raw.endswith(b"\\n") and not include_partial:
+            fp.seek(pos)
+            break
+        pos = fp.tell()
+        chunks.append(raw.decode("utf-8", errors="replace"))
+    return chunks, pos
+
+
+def emit_chunks(chunks, pos):
+    if chunks:
+        out = "".join(chunks)
+        if not out.endswith("\\n"):
+            out += "\\n"
+        sys.stdout.write(out)
+        sys.stdout.write(f"@@NEKO_OFFSET:{pos}@@\\n")
+        sys.stdout.flush()
+        return True
+    return False
+
+
+wait_deadline = time.monotonic() + 20.0
+while not log_path.exists() and time.monotonic() < wait_deadline:
+    if superseded():
+        raise SystemExit(0)
+    if done_path.exists():
+        break
+    time.sleep(0.25)
+
+if not log_path.exists():
+    if done_path.exists():
+        status = done_path.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+        print(f"@@NEKO_DONE:{status}@@", flush=True)
+        raise SystemExit(0)
+    print("@@NEKO_DONE:FAILED runner_log_missing@@", flush=True)
+    raise SystemExit(1)
+
+t_start = time.monotonic()
+last_emit = time.monotonic()
+pos = offset
+
+with log_path.open("rb") as fp:
+    fp.seek(offset)
+    while True:
+        if superseded():
+            raise SystemExit(0)
+
+        chunks, pos = drain_lines(fp, include_partial=False)
+        if emit_chunks(chunks, pos):
+            last_emit = time.monotonic()
+
+        if done_path.exists():
+            chunks, pos = drain_lines(fp, include_partial=True)
+            emit_chunks(chunks, pos)
+            raw_done = done_path.read_text(encoding="utf-8", errors="replace").strip()
+            status = raw_done.splitlines()[0].strip() if raw_done else "FAILED empty_done"
+            print(f"@@NEKO_DONE:{status}@@", flush=True)
+            raise SystemExit(0)
+
+        if not pid_alive():
+            time.sleep(2.0)
+            chunks, pos = drain_lines(fp, include_partial=True)
+            emit_chunks(chunks, pos)
+            if done_path.exists():
+                raw_done = done_path.read_text(encoding="utf-8", errors="replace").strip()
+                status = raw_done.splitlines()[0].strip() if raw_done else "FAILED empty_done"
+                print(f"@@NEKO_DONE:{status}@@", flush=True)
+                raise SystemExit(0)
+            print("@@NEKO_DONE:FAILED process_exited_without_done@@", flush=True)
+            raise SystemExit(1)
+
+        now = time.monotonic()
+        if (now - t_start) >= slice_sec:
+            print(f"@@NEKO_SLICE_END:{pos}@@", flush=True)
+            raise SystemExit(0)
+
+        if (now - last_emit) >= ping_interval:
+            print("@@NEKO_PING@@", flush=True)
+            last_emit = now
+
+        time.sleep(0.5)
+"""
+
+
+def bump_remote_tail_gen(session: str, gen: int, tmp_dir: Path):
+    gen_file = tmp_dir / "_tail_gen.txt"
+    try:
+        gen_file.write_text(str(gen), encoding="utf-8")
+        run_colab(["upload", "-s", session, str(gen_file), "/content/tail_gen"], timeout=30)
+    except Exception as e:
+        print(f"[RECONNECT WARN] tail_gen upload failed: {e}", flush=True)
+    finally:
+        gen_file.unlink(missing_ok=True)
+
+
+def stream_detached_training(
+    session: str,
+    net_id: str,
+    out_dir: Path,
+    last_synced: list[int],
+    slice_sec: int = 300,
+    max_consec_drops: int = 20,
+) -> bool:
+    tail_script = out_dir / "_colab_tail.py"
+    tail_script.write_text(build_tail_script(), encoding="utf-8")
+    offset = 0
+    tail_gen = 0
+    consec_drops = 0
+    try:
+        while True:
+            tail_gen += 1
+            if tail_gen > 1:
+                bump_remote_tail_gen(session, tail_gen, out_dir)
+                time.sleep(1.0)
+
+            exec_args = [
+                "exec",
+                "-s",
+                session,
+                "--timeout",
+                "0",
+                "--env",
+                f"NEKO_TAIL_OFFSET={offset}",
+                "--env",
+                f"NEKO_TAIL_GEN={tail_gen}",
+                "--env",
+                f"NEKO_TAIL_SLICE_SEC={slice_sec}",
+                "-f",
+                str(tail_script),
+            ]
+            cmd, env = colab_cmd(exec_args)
+            t_conn = time.monotonic()
+            slice_ended = False
+            done_status = None
+            tail_buf: list[str] = []
+
+            proc = subprocess.Popen(
+                cmd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                stripped = line.strip()
+                if stripped.startswith("@@NEKO_OFFSET:") and stripped.endswith("@@"):
+                    val = stripped[len("@@NEKO_OFFSET:") : -2]
+                    if val.isdigit():
+                        offset = int(val)
+                    continue
+                if stripped == "@@NEKO_PING@@":
+                    continue
+                if stripped.startswith("@@NEKO_SLICE_END:") and stripped.endswith("@@"):
+                    val = stripped[len("@@NEKO_SLICE_END:") : -2]
+                    if val.isdigit():
+                        offset = int(val)
+                    slice_ended = True
+                    continue
+                if stripped.startswith("@@NEKO_DONE:") and stripped.endswith("@@"):
+                    done_status = stripped[len("@@NEKO_DONE:") : -2]
+                    continue
+
+                print(line, end="", flush=True)
+                tail_buf.append(line)
+                if len(tail_buf) > 40:
+                    tail_buf.pop(0)
+
+            proc.wait()
+            elapsed = time.monotonic() - t_conn
+
+            if done_status is not None:
+                if not done_status.startswith("SUCCESS"):
+                    print(f"\n[ERROR] Remote training finished with status: {done_status}", flush=True)
+                return done_status.startswith("SUCCESS")
+
+            if slice_ended:
+                consec_drops = 0
+                continue
+
+            # Unexpected WebSocket disconnect or transient exec failure
+            if elapsed >= 30.0:
+                consec_drops = 0
+            consec_drops += 1
+
+            try:
+                sr = run_colab(["sessions"], timeout=25)
+                if f"[{session}]" not in sr.stdout:
+                    print(f"\n[RECONNECT] Session '{session}' is no longer active on server!", flush=True)
+                    return False
+            except Exception as e:
+                print(f"[RECONNECT WARN] sessions check failed: {e}", flush=True)
+
+            if consec_drops > max_consec_drops:
+                print(
+                    f"\n[ERROR] Exceeded {max_consec_drops} consecutive WebSocket reconnect attempts.",
+                    flush=True,
+                )
+                return False
+
+            backoff = min(15, 3 * consec_drops)
+            print(
+                f"\n[RECONNECT] WebSocket dropped at byte {offset} — "
+                f"reconnecting fresh WebSocket in {backoff}s (attempt {consec_drops}/{max_consec_drops})...",
+                flush=True,
+            )
+            time.sleep(backoff)
+    finally:
+        tail_script.unlink(missing_ok=True)
 
 
 def download_final_artifacts(session: str, net_id: str, out_dir: Path):
@@ -343,12 +611,12 @@ def download_final_artifacts(session: str, net_id: str, out_dir: Path):
     return ok
 
 
-def build_env_flags(args) -> list[str]:
-    pairs = [
-        ("NET_ID", args.net_id),
-        ("DATA_MIX", args.data_mix),
-        ("SAVE_RATE", str(args.save_rate)),
-    ]
+def build_env_dict(args) -> dict[str, str]:
+    env_map: dict[str, str] = {
+        "NET_ID": str(args.net_id),
+        "DATA_MIX": str(args.data_mix),
+        "SAVE_RATE": str(args.save_rate),
+    }
     for flag, key in [
         (args.start_sb, "START_SB"),
         (args.end_sb, "END_SB"),
@@ -365,9 +633,13 @@ def build_env_flags(args) -> list[str]:
         (args.selfplay_raw_sha256, "SELFPLAY_RAW_SHA256"),
     ]:
         if flag is not None:
-            pairs.append((key, str(flag)))
+            env_map[key] = str(flag)
+    return env_map
+
+
+def build_env_flags(args) -> list[str]:
     flags = []
-    for k, v in pairs:
+    for k, v in build_env_dict(args).items():
         flags.extend(["--env", f"{k}={v}"])
     return flags
 
@@ -442,8 +714,32 @@ def main():
         if ru.returncode != 0:
             raise RuntimeError(f"Upload failed: {ru.stderr or ru.stdout}")
 
-        if args.resume:
-            upload_resume_chunked(args.session, args.resume, args.out_dir / "_resume_upload_tmp")
+        print(f"[UPLOAD] {REMOTE_SCRIPT} -> /content/colab_train.py", flush=True)
+        rr = run_colab(["upload", "-s", args.session, str(REMOTE_SCRIPT), "/content/colab_train.py"], timeout=60)
+        if rr.returncode != 0:
+            raise RuntimeError(f"Upload colab_train.py failed: {rr.stderr or rr.stdout}")
+
+        env_json = args.out_dir / "_train_env.json"
+        launch_script = args.out_dir / "_colab_launch.py"
+        try:
+            env_json.write_text(json.dumps(build_env_dict(args), indent=2), encoding="utf-8")
+            re_up = run_colab(["upload", "-s", args.session, str(env_json), "/content/train_env.json"], timeout=60)
+            if re_up.returncode != 0:
+                raise RuntimeError(f"Upload train_env.json failed: {re_up.stderr or re_up.stdout}")
+
+            if args.resume:
+                upload_resume_chunked(args.session, args.resume, args.out_dir / "_resume_upload_tmp")
+
+            launch_script.write_text(build_detached_launch_script(), encoding="utf-8")
+            rl = run_colab(["exec", "-s", args.session, "--timeout", "60", "-f", str(launch_script)], timeout=90)
+            launch_out = (rl.stdout or "") + (rl.stderr or "")
+            if rl.returncode != 0 or "LAUNCHED_PID=" not in launch_out:
+                raise RuntimeError(f"Detached launch failed (rc={rl.returncode}): {launch_out.strip()[-400:]}")
+            pid_line = next((l.strip() for l in launch_out.splitlines() if "LAUNCHED_PID=" in l), "LAUNCHED_PID=?")
+            print(f"[LAUNCH] Detached colab_train.py ({pid_line}) — Jupyter kernel is idle & reconnectable.", flush=True)
+        finally:
+            env_json.unlink(missing_ok=True)
+            launch_script.unlink(missing_ok=True)
 
         def sync_loop():
             # Wait 10 minutes before first sync probe so setup/download/early sb skip noisy 404s
@@ -461,37 +757,8 @@ def main():
         sync_thread = threading.Thread(target=sync_loop, daemon=True)
         sync_thread.start()
 
-        exec_args = ["exec", "-s", args.session, "--timeout", "0", *env_flags, "-f", str(REMOTE_SCRIPT)]
-        print(f"\n[START] Streaming live training from {gpu_label} (Ctrl+C safely stops VM)...\n", flush=True)
-        cmd, env = colab_cmd(exec_args)
-        proc = subprocess.Popen(
-            cmd,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-        )
-        tail_buf = []
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            print(line, end="", flush=True)
-            tail_buf.append(line)
-            if len(tail_buf) > 40:
-                tail_buf.pop(0)
-        rc = proc.wait()
-
-        if rc == 0:
-            succeeded = True
-        else:
-            joined = "".join(tail_buf)
-            if any(k in joined for k in ("WebSocketConnectionClosedException", "Connection was lost", "ConnectionError", "RemoteDisconnected")):
-                stop_sync.set()
-                succeeded = http_poll_until_done(args.session, args.net_id, args.out_dir, last_synced)
-            else:
-                print(f"\n[ERROR] Remote training exited with rc={rc}", flush=True)
-                succeeded = False
+        print(f"\n[START] Streaming live training from {gpu_label} via auto-reconnecting WebSocket (Ctrl+C safely stops VM)...\n", flush=True)
+        succeeded = stream_detached_training(args.session, args.net_id, args.out_dir, last_synced)
 
         stop_sync.set()
         if succeeded:

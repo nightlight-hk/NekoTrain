@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import tarfile
 import time
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -34,6 +35,7 @@ BUNDLE = Path("/content/train_bundle.tar.gz")
 TRAIN_LOG = Path("/content/train.log")
 LATEST_SB_FILE = Path("/content/LATEST_SB")
 DONE_FILE = Path("/content/DONE")
+ENV_FILE = Path("/content/train_env.json")
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
@@ -145,6 +147,18 @@ def utc_now() -> str:
 def env_opt(name: str, default=None):
     v = os.environ.get(name, "").strip()
     return v if v else default
+
+
+def load_env_file(path: Path = ENV_FILE) -> int:
+    """Load JSON KEY->VALUE overrides from path into os.environ."""
+    if not path.exists():
+        return 0
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError(f"Expected JSON object in {path}, got {type(raw).__name__}")
+    for k, v in raw.items():
+        os.environ[str(k)] = str(v)
+    return len(raw)
 
 
 def sha256_file(path: Path, chunk_size: int = 8 * 1024 * 1024) -> str:
@@ -435,6 +449,11 @@ def reassemble_and_verify_resume() -> str:
 
 
 def main():
+    loaded_env = load_env_file()
+    DONE_FILE.unlink(missing_ok=True)
+    LATEST_SB_FILE.unlink(missing_ok=True)
+    if loaded_env:
+        print(f"[ENV] Loaded {loaded_env} variable(s) from {ENV_FILE}", flush=True)
     print("=== 1. HARDWARE PROBE ===", flush=True)
     gpu_info = run_step("nvidia-smi --query-gpu=name,memory.total --format=csv,noheader", "gpu", interval=2.0).strip()
     run_step("df -h /content && free -h && nproc", "sys", interval=2.0)
@@ -692,5 +711,18 @@ codegen-units = 1
     print(f"\n=== DONE: SUCCESS sb={end_sb} ===", flush=True)
 
 
+def run_main():
+    try:
+        main()
+    except BaseException as exc:
+        traceback.print_exc()
+        if not DONE_FILE.exists():
+            try:
+                atomic_write_text(DONE_FILE, f"FAILED {type(exc).__name__}: {exc} {utc_now()}\n")
+            except Exception:
+                pass
+        raise SystemExit(1)
+
+
 if __name__ == "__main__":
-    main()
+    run_main()

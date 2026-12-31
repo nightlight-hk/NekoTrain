@@ -1,7 +1,10 @@
 import importlib.util
+import json
 import os
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -144,6 +147,119 @@ class TestPhase3Scripts(unittest.TestCase):
         self.assertIn("dl_ex.submit", src)
         self.assertIn("[GPU_UTIL]", src)
         self.assertNotIn('tar_env["GZIP"]', src)
+
+    def test_colab_load_env_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            env_path = Path(td) / "train_env.json"
+            env_path.write_text(
+                json.dumps({"DATA_MIX": "phase3_bt6", "START_SB": 21, "NET_ID": "test_net"}),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"DATA_MIX": "old"}, clear=True):
+                count = colab_train.load_env_file(env_path)
+                self.assertEqual(count, 3)
+                self.assertEqual(os.environ["DATA_MIX"], "phase3_bt6")
+                self.assertEqual(os.environ["START_SB"], "21")
+                self.assertEqual(os.environ["NET_ID"], "test_net")
+
+    def test_local_train_env_dict_and_flags_parity(self):
+        argv = [
+            "local_train.py",
+            "--net-id", "nekochess_phase3_bt6",
+            "--data-mix", "phase3_bt6",
+            "--start-sb", "21",
+            "--end-sb", "120",
+            "--final-sb", "120",
+            "--wdl-start", "0.2667",
+            "--wdl-end", "0.35",
+            "--init-lr", "0.0002",
+            "--final-lr", "0.000005",
+            "--save-rate", "20",
+        ]
+        with mock.patch.object(sys, "argv", argv):
+            args = local_train.parse_args()
+        env_dict = local_train.build_env_dict(args)
+        flags = local_train.build_env_flags(args)
+        self.assertEqual(len(flags), 2 * len(env_dict))
+        for i in range(0, len(flags), 2):
+            self.assertEqual(flags[i], "--env")
+            k, v = flags[i + 1].split("=", 1)
+            self.assertEqual(env_dict[k], v)
+
+    def test_detached_launch_script_compiles(self):
+        src = local_train.build_detached_launch_script()
+        compile(src, "detached_launch.py", "exec")
+        self.assertIn("start_new_session=True", src)
+        self.assertIn("LAUNCHED_PID=", src)
+        self.assertIn("/content/colab_train.py", src)
+
+    def test_tail_script_normal_slice_and_gen_handoff(self):
+        tail_src = local_train.build_tail_script()
+        compile(tail_src, "tail_remote.py", "exec")
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            tail_py = d / "tail.py"
+            tail_py.write_text(tail_src, encoding="utf-8")
+            log_p = d / "runner.log"
+            done_p = d / "DONE"
+            pid_p = d / "runner.pid"
+            gen_p = d / "tail_gen"
+
+            def base_env(offset: int, gen: int, slice_sec: float):
+                env = os.environ.copy()
+                env.update({
+                    "NEKO_LOG_PATH": str(log_p),
+                    "NEKO_DONE_PATH": str(done_p),
+                    "NEKO_PID_PATH": str(pid_p),
+                    "NEKO_GEN_PATH": str(gen_p),
+                    "NEKO_TAIL_OFFSET": str(offset),
+                    "NEKO_TAIL_GEN": str(gen),
+                    "NEKO_TAIL_SLICE_SEC": str(slice_sec),
+                    "NEKO_TAIL_PING_SEC": "60",
+                })
+                return env
+
+            # Test 1: normal streaming + DONE marker + partial line flushed at EOF
+            pid_p.write_text(str(os.getpid()), encoding="utf-8")
+            log_p.write_bytes(b"line1\nline2\npartial_end")
+            done_p.write_text("SUCCESS sb=120 2026-12-31T00:00:00Z\n", encoding="utf-8")
+            r1 = subprocess.run([sys.executable, str(tail_py)], env=base_env(0, 1, 10.0), capture_output=True, text=True, timeout=10)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertIn("line1\nline2\n@@NEKO_OFFSET:12@@\npartial_end\n", r1.stdout)
+            self.assertIn("@@NEKO_OFFSET:23@@", r1.stdout)
+            self.assertIn("@@NEKO_DONE:SUCCESS sb=120 2026-12-31T00:00:00Z@@", r1.stdout)
+
+            # Test 2: slice rotation keeps exact offset without duplicating or dropping lines
+            done_p.unlink()
+            log_p.write_bytes(b"alpha\nbeta\npart_")
+            r2 = subprocess.run([sys.executable, str(tail_py)], env=base_env(0, 1, 0.6), capture_output=True, text=True, timeout=10)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertIn("alpha\nbeta\n", r2.stdout)
+            self.assertNotIn("part_", r2.stdout)
+            expected_off = len(b"alpha\nbeta\n")
+            self.assertIn(f"@@NEKO_SLICE_END:{expected_off}@@", r2.stdout)
+
+            log_p.write_bytes(b"alpha\nbeta\npart_complete\ngamma\n")
+            done_p.write_text("SUCCESS sb=120\n", encoding="utf-8")
+            r3 = subprocess.run([sys.executable, str(tail_py)], env=base_env(expected_off, 2, 10.0), capture_output=True, text=True, timeout=10)
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+            self.assertNotIn("alpha", r3.stdout)
+            self.assertNotIn("beta", r3.stdout)
+            self.assertIn("part_complete\ngamma\n", r3.stdout)
+            self.assertIn("@@NEKO_DONE:SUCCESS sb=120@@", r3.stdout)
+
+            # Test 3: tail_gen bump terminates active tailer promptly
+            done_p.unlink()
+            gen_p.write_text("1", encoding="utf-8")
+            t0 = time.monotonic()
+            proc = subprocess.Popen([sys.executable, str(tail_py)], env=base_env(expected_off, 1, 30.0), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            time.sleep(0.3)
+            gen_p.write_text("2", encoding="utf-8")
+            proc.communicate(timeout=5)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(proc.returncode, 0)
+            self.assertLess(elapsed, 2.5)
 
 
 if __name__ == "__main__":
