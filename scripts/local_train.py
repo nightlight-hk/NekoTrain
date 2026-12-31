@@ -35,6 +35,10 @@ BUNDLE_PATH = ROOT / "temp" / "train_bundle.tar.gz"
 EXPECTED_NEKO_BYTES = 15_763_512
 
 
+def expected_neko_bytes(hl_size: int = 1024) -> int:
+    return 40 + ((10 * 768 * hl_size) + hl_size + (8 * 2 * hl_size) + 8) * 2
+
+
 def colab_cmd(args: list[str], extra_env: dict | None = None):
     env = os.environ.copy()
     if extra_env:
@@ -579,10 +583,11 @@ def stream_detached_training(
         tail_script.unlink(missing_ok=True)
 
 
-def download_final_artifacts(session: str, net_id: str, out_dir: Path):
+def download_final_artifacts(session: str, net_id: str, out_dir: Path, hl_size: int = 1024):
     final_neko = out_dir / f"{net_id}_final.neko"
     final_ckpt = out_dir / f"{net_id}_final_ckpt.tar.gz"
     final_log = out_dir / f"{net_id}_train.log"
+    exp_bytes = expected_neko_bytes(hl_size)
 
     print("\n[DOWNLOAD] Fetching final artifacts...", flush=True)
     r_neko = run_colab(["download", "-s", session, "/content/final.neko", str(final_neko)], timeout=180)
@@ -592,9 +597,9 @@ def download_final_artifacts(session: str, net_id: str, out_dir: Path):
     ok = True
     if r_neko.returncode == 0 and final_neko.exists():
         sz = final_neko.stat().st_size
-        mark = "OK" if sz == EXPECTED_NEKO_BYTES else f"UNEXPECTED SIZE (expected {EXPECTED_NEKO_BYTES:,})"
+        mark = "OK" if sz == exp_bytes else f"UNEXPECTED SIZE (expected {exp_bytes:,})"
         print(f"  {final_neko} : {sz:,} bytes [{mark}]", flush=True)
-        if sz != EXPECTED_NEKO_BYTES:
+        if sz != exp_bytes:
             ok = False
     else:
         print(f"  [ERROR] Failed to download final.neko (rc={r_neko.returncode})", flush=True)
@@ -616,6 +621,7 @@ def build_env_dict(args) -> dict[str, str]:
         "NET_ID": str(args.net_id),
         "DATA_MIX": str(args.data_mix),
         "SAVE_RATE": str(args.save_rate),
+        "HL_SIZE": str(args.hl_size),
     }
     for flag, key in [
         (args.start_sb, "START_SB"),
@@ -649,8 +655,9 @@ def parse_args():
     ap.add_argument("--session", default="phase1")
     ap.add_argument("--gpu", default="auto", help="auto (L4->A100->T4-hm), L4, A100, or T4-hm")
     ap.add_argument("--net-id", default="nekochess_phase1")
+    ap.add_argument("--hl-size", type=int, default=1024, help="NNUE hidden layer size per perspective (1024 or 2048)")
     ap.add_argument("--data-mix", default="phase1",
-                    help="phase1 (75 DFRC/25 T80), phase2 (20 DFRC/80 T80), phase3_bt6 (60 BT6/15 wrongIsRight/15 T80/10 selfplay), phase3 (55 selfplay/35 T80/10 DFRC), phase3_selfplay_only, experimental phase1_diverse/phase2_diverse, or custom DATA_SPECS")
+                    help="v3_phase1 (50 DFRC/20 T80/20 wrongIsRight/10 BT6), v3_phase2 (45 T80/25 wrongIsRight/15 DFRC/10 BT6/5 selfplay), phase1 (75 DFRC/25 T80), phase2 (20 DFRC/80 T80), phase3_bt6, phase3, phase3_selfplay_only, experimental phase1_diverse/phase2_diverse, or custom DATA_SPECS")
     ap.add_argument("--selfplay-gdrive-id", default=None, help="Google Drive file ID for self-play .data/.zst/.gz")
     ap.add_argument("--selfplay-url", default=None, help="Direct HTTP(S) URL for self-play .data/.zst/.gz")
     ap.add_argument("--selfplay-format", default=None, choices=["zst", "gz", "raw"], help="Override self-play archive format")
@@ -684,6 +691,7 @@ def main():
     print(f"  Session  : {args.session}")
     print(f"  GPU      : {args.gpu}")
     print(f"  Net ID   : {args.net_id}")
+    print(f"  HL size  : {args.hl_size}")
     print(f"  Data mix : {args.data_mix}")
     print(f"  Env args : {' '.join(env_flags)}")
     print(f"  Resume   : {args.resume or 'None (fresh)'}")
@@ -762,7 +770,7 @@ def main():
 
         stop_sync.set()
         if succeeded:
-            ok = download_final_artifacts(args.session, args.net_id, args.out_dir)
+            ok = download_final_artifacts(args.session, args.net_id, args.out_dir, hl_size=args.hl_size)
             if ok:
                 print("\n============================================", flush=True)
                 print("TRAINING SESSION COMPLETE", flush=True)

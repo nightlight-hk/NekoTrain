@@ -53,6 +53,29 @@ class TestExportNeko(unittest.TestCase):
             export_neko.convert(exact_inp, out_exact)
             self.assertEqual(out_padded.read_bytes(), out_exact.read_bytes())
 
+    def test_2048_roundtrip_and_padding(self):
+        lay = export_neko.layout_for_hidden_size(2048)
+        self.assertEqual(lay["expected_neko_bytes"], 31_526_968)
+        self.assertEqual(lay["pad_len"], 48)
+        with tempfile.TemporaryDirectory() as td:
+            l0w = b"\x01\x00" * lay["l0w_count"]
+            l0b = b"\x02\x00" * lay["l0b_count"]
+            l1w = struct.pack(f"<{lay['l1w_count']}h", *([42] * lay["l1w_count"]))
+            l1b = struct.pack(f"<{lay['l1b_count']}h", *([-16] * lay["l1b_count"]))
+            raw = l0w + l0b + l1w + l1b
+            self.assertEqual(len(raw), lay["expected_raw_bytes"])
+
+            inp = Path(td) / "quantised_2048.bin"
+            out = Path(td) / "model_2048.neko"
+            inp.write_bytes(raw + lay["expected_pad_bytes"])
+            export_neko.convert(inp, out, hidden_size=2048)
+
+            blob = out.read_bytes()
+            self.assertEqual(len(blob), 31_526_968)
+            hdr = struct.unpack("<4sIIIIIiiiI", blob[:40])
+            self.assertEqual(hdr, (b"NEKO", 1, 768, 10, 2048, 8, 255, 64, 400, 0))
+            self.assertEqual(blob[40:], raw)
+
     def test_rejects_screlu_overflow_weights(self):
         with tempfile.TemporaryDirectory() as td:
             out = Path(td) / "bad.neko"

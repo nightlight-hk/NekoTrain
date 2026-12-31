@@ -261,6 +261,30 @@ class TestPhase3Scripts(unittest.TestCase):
             self.assertEqual(proc.returncode, 0)
             self.assertLess(elapsed, 2.5)
 
+    def test_v3_2048_mix_configs_and_hl_size(self):
+        self.assertEqual(local_train.expected_neko_bytes(1024), 15_763_512)
+        self.assertEqual(local_train.expected_neko_bytes(2048), 31_526_968)
+        self.assertEqual(len(colab_train.V3_DATASETS), 4)
+        for name, is_p3_exp, min_disk_exp in [("v3_phase1", False, 65.0), ("v3_phase2", True, 72.0)]:
+            datasets, specs, is_p3, min_disk = colab_train.get_mix_config(name)
+            self.assertEqual(len(datasets), 4)
+            self.assertEqual(is_p3, is_p3_exp)
+            self.assertGreaterEqual(min_disk, min_disk_exp)
+            weights = [float(item.rsplit(":", 1)[1]) for item in specs.split(",")]
+            self.assertAlmostEqual(sum(weights), 1.0, places=6)
+
+        argv = [
+            "local_train.py",
+            "--net-id", "nekochess_v3_2048_p1",
+            "--hl-size", "2048",
+            "--data-mix", "v3_phase1",
+        ]
+        with mock.patch.object(sys, "argv", argv):
+            args = local_train.parse_args()
+        env_dict = local_train.build_env_dict(args)
+        self.assertEqual(env_dict["HL_SIZE"], "2048")
+        self.assertEqual(env_dict["DATA_MIX"], "v3_phase1")
+
 
 if __name__ == "__main__":
     unittest.main()

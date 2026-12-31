@@ -83,6 +83,12 @@ BT6_DATASETS = [
         10_700_000_000,
     ),
 ]
+V3_DATASETS = [
+    CORE_DATASETS[0],   # dfrc_n5000.binpack (~31.0 GB, ODbL)
+    BT6_DATASETS[4],    # test80.binpack (~10.7 GB, ODbL)
+    BT6_DATASETS[3],    # wrongIsRight.binpack (~7.3 GB, ODbL)
+    BT6_DATASETS[0],    # bt6_2024_01.binpack (~8.9 GB, ODbL)
+]
 
 
 def get_mix_config(data_mix: str):
@@ -90,6 +96,24 @@ def get_mix_config(data_mix: str):
     mix = data_mix.lower()
     use_t90 = mix in ("phase1_diverse", "phase2_diverse") or "test90" in mix
     is_phase3 = mix.startswith("phase3") or "selfplay.data" in mix
+
+    if mix == "v3_phase1":
+        specs = (
+            f"{DATA_DIR / 'dfrc_n5000.binpack'}:0.50,"
+            f"{DATA_DIR / 'test80.binpack'}:0.20,"
+            f"{DATA_DIR / 'wrongIsRight.binpack'}:0.20,"
+            f"{DATA_DIR / 'bt6_2024_01.binpack'}:0.10"
+        )
+        return V3_DATASETS, specs, False, 65.0
+    if mix == "v3_phase2":
+        specs = (
+            f"{DATA_DIR / 'test80.binpack'}:0.45,"
+            f"{DATA_DIR / 'wrongIsRight.binpack'}:0.25,"
+            f"{DATA_DIR / 'dfrc_n5000.binpack'}:0.15,"
+            f"{DATA_DIR / 'bt6_2024_01.binpack'}:0.10,"
+            f"{DATA_DIR / 'selfplay.data'}:0.05"
+        )
+        return V3_DATASETS, specs, True, 72.0
 
     if mix == "phase3_bt6":
         datasets = BT6_DATASETS
@@ -366,7 +390,7 @@ def atomic_write_text(path: Path, text: str):
     os.replace(tmp, path)
 
 
-def export_checkpoint(sb_dir: Path, sb: int, is_final: bool = False):
+def export_checkpoint(sb_dir: Path, sb: int, is_final: bool = False, hl_size: int = 1024):
     qbin = sb_dir / "quantised.bin"
     if not qbin.exists():
         print(f"[EXPORT WARN] Missing {qbin}", flush=True)
@@ -374,7 +398,7 @@ def export_checkpoint(sb_dir: Path, sb: int, is_final: bool = False):
     neko_dst = Path("/content/final.neko") if is_final else Path("/content/latest.neko")
     neko_tmp = neko_dst.with_suffix(".neko.tmp")
     r = subprocess.run(
-        ["python3", str(WORK / "export_neko.py"), str(qbin), str(neko_tmp)],
+        ["python3", str(WORK / "export_neko.py"), "--hidden-size", str(hl_size), str(qbin), str(neko_tmp)],
         capture_output=True,
         text=True,
     )
@@ -544,6 +568,7 @@ codegen-units = 1
     m_vram = re.search(r"(\d+)\s*MiB", gpu_info, re.IGNORECASE)
     vram_mib = int(m_vram.group(1)) if m_vram else 0
 
+    hl_size = int(env_opt("HL_SIZE", "1024"))
     if any(k in gpu_upper for k in ("A100", "H100", "RTX PRO")) or ("G4" in gpu_upper and vram_mib >= 40000):
         def_start, def_end, def_final = 1, 640, 640
         def_wdl_s, def_wdl_e = 0.25, 0.50
@@ -553,8 +578,12 @@ codegen-units = 1
     elif "T4" in gpu_upper:
         if ncpu < 4:
             raise RuntimeError(f"T4 VM has only {ncpu} vCPUs (< 4); refusing to run CPU-bottlenecked")
-        def_start, def_end, def_final = 1, 160, 640
-        def_wdl_s, def_wdl_e = 0.25, 0.3125
+        if hl_size >= 2048:
+            def_start, def_end, def_final = 1, 120, 640
+            def_wdl_s, def_wdl_e = 0.25, 0.2969
+        else:
+            def_start, def_end, def_final = 1, 160, 640
+            def_wdl_s, def_wdl_e = 0.25, 0.3125
     else:
         raise RuntimeError(f"Unexpected GPU: {gpu_info}")
 
@@ -583,6 +612,7 @@ codegen-units = 1
         "DATA_SPECS": data_specs,
         "NET_ID": net_id,
         "OUT_DIR": str(CKPT_DIR),
+        "HL_SIZE": str(hl_size),
         "BATCH_SIZE": str(batch_size),
         "BATCHES_PER_SB": str(batches_per_sb),
         "START_SB": str(start_sb),
@@ -602,7 +632,7 @@ codegen-units = 1
         train_env["RESUME_PATH"] = resume_path
 
     print(
-        f"NET_ID={net_id} GPU={gpu_info} THREADS={threads} BUF_MB={buf_mb} Q={batch_queue_size} "
+        f"NET_ID={net_id} HL={hl_size} GPU={gpu_info} THREADS={threads} BUF_MB={buf_mb} Q={batch_queue_size} "
         f"SB={start_sb}..{end_sb}/{final_sb} LR={init_lr}->{final_lr} "
         f"WDL={wdl_start}->{wdl_end} SAVE_RATE={save_rate} MIX={data_mix}",
         flush=True,
@@ -681,7 +711,7 @@ codegen-units = 1
                             if pending_export is not None:
                                 pending_export.result()
                             pending_export = export_ex.submit(
-                                export_checkpoint, CKPT_DIR / f"{net_id}-{sb_num}", sb_num, False
+                                export_checkpoint, CKPT_DIR / f"{net_id}-{sb_num}", sb_num, False, hl_size
                             )
             else:
                 if proc.poll() is not None:
@@ -706,7 +736,7 @@ codegen-units = 1
         raise RuntimeError(f"neko_trainer failed with rc={rc}")
 
     final_dir = CKPT_DIR / f"{net_id}-{end_sb}"
-    export_checkpoint(final_dir, end_sb, is_final=True)
+    export_checkpoint(final_dir, end_sb, is_final=True, hl_size=hl_size)
     atomic_write_text(DONE_FILE, f"SUCCESS sb={end_sb} {utc_now()}\n")
     print(f"\n=== DONE: SUCCESS sb={end_sb} ===", flush=True)
 
