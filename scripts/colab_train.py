@@ -372,12 +372,9 @@ def export_checkpoint(sb_dir: Path, sb: int, is_final: bool = False):
 
     tgz_dst = Path("/content/final_ckpt.tar.gz") if is_final else Path("/content/latest_ckpt.tar.gz")
     tgz_tmp = tgz_dst.with_suffix(".gz.tmp")
-    tar_env = os.environ.copy()
-    tar_env["GZIP"] = "-1"
     subprocess.run(
         ["tar", "--exclude=raw.bin", "-I", "gzip -1", "-cf", str(tgz_tmp), "-C", str(sb_dir.parent), sb_dir.name],
         check=True,
-        env=tar_env,
     )
     os.replace(tgz_tmp, tgz_dst)
     if not is_final:
@@ -454,21 +451,45 @@ def main():
         tf.extractall(WORK, filter="data")
     resume_path = reassemble_and_verify_resume()
 
-    print("\n=== 3. RUST & BULLET BUILD ===", flush=True)
-    env = os.environ.copy()
-    cargo_bin = Path.home() / ".cargo" / "bin"
-    env["PATH"] = f"{cargo_bin}:{env.get('PATH', '')}"
-    if not (cargo_bin / "cargo").exists() and shutil.which("cargo") is None:
-        run_step(
-            "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal",
-            "rustup",
-            env=env,
-        )
-    if not BULLET_DIR.exists():
-        run_step(f"git clone --depth 1 https://github.com/jw1912/bullet.git {BULLET_DIR}", "clone", env=env)
+    print("\n=== 3. RUST BUILD & PARALLEL DATASET STAGING (NVMe) ===", flush=True)
+    data_mix = env_opt("DATA_MIX", "phase1")
+    datasets, data_specs, is_phase3, min_disk_gib = get_mix_config(data_mix)
+    sp_url = resolve_selfplay_url()
+    existing_sp = DATA_DIR / "selfplay.data"
 
-    (TRAINER_DIR / "src").mkdir(parents=True, exist_ok=True)
-    cargo_toml = """[package]
+    if is_phase3 and not sp_url and not existing_sp.exists():
+        raise RuntimeError(
+            f"DATA_MIX={data_mix!r} requires SELFPLAY_GDRIVE_ID, SELFPLAY_URL, or existing {existing_sp}"
+        )
+    check_free_disk_gib(Path("/content"), min_disk_gib)
+
+    def stage_all_data():
+        if is_phase3:
+            if sp_url:
+                prepare_selfplay_dataset(sp_url)
+            else:
+                recs = verify_selfplay_data(existing_sp, env_opt("SELFPLAY_RAW_SHA256"))
+                print(f"[SP-DL] Using existing {existing_sp} ({recs:,} records)", flush=True)
+        if datasets:
+            download_datasets(datasets)
+
+    with ThreadPoolExecutor(max_workers=1) as dl_ex:
+        dl_future = dl_ex.submit(stage_all_data)
+
+        env = os.environ.copy()
+        cargo_bin = Path.home() / ".cargo" / "bin"
+        env["PATH"] = f"{cargo_bin}:{env.get('PATH', '')}"
+        if not (cargo_bin / "cargo").exists() and shutil.which("cargo") is None:
+            run_step(
+                "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal",
+                "rustup",
+                env=env,
+            )
+        if not BULLET_DIR.exists():
+            run_step(f"git clone --depth 1 https://github.com/jw1912/bullet.git {BULLET_DIR}", "clone", env=env)
+
+        (TRAINER_DIR / "src").mkdir(parents=True, exist_ok=True)
+        cargo_toml = """[package]
 name = "neko_trainer"
 version = "0.1.0"
 edition = "2024"
@@ -484,38 +505,18 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 """
-    (TRAINER_DIR / "Cargo.toml").write_text(cargo_toml)
-    shutil.copy2(WORK / "train_neko.rs", TRAINER_DIR / "src" / "main.rs")
-    if Path("/usr/local/cuda").exists() and "CUDA_PATH" not in env:
-        env["CUDA_PATH"] = "/usr/local/cuda"
-    existing_rf = env.get("RUSTFLAGS", "").strip()
-    env["RUSTFLAGS"] = f"{existing_rf} -C target-cpu=native".strip()
-    t_b0 = time.time()
-    run_step("cargo build --release", "cargo", env=env, cwd=TRAINER_DIR)
-    print(f"[BUILD] finished in {time.time() - t_b0:.1f}s", flush=True)
+        (TRAINER_DIR / "Cargo.toml").write_text(cargo_toml)
+        shutil.copy2(WORK / "train_neko.rs", TRAINER_DIR / "src" / "main.rs")
+        if Path("/usr/local/cuda").exists() and "CUDA_PATH" not in env:
+            env["CUDA_PATH"] = "/usr/local/cuda"
+        existing_rf = env.get("RUSTFLAGS", "").strip()
+        env["RUSTFLAGS"] = f"{existing_rf} -C target-cpu=native".strip()
+        t_b0 = time.time()
+        run_step("cargo build --release", "cargo", env=env, cwd=TRAINER_DIR)
+        print(f"[BUILD] finished in {time.time() - t_b0:.1f}s", flush=True)
 
-    data_mix = env_opt("DATA_MIX", "phase1")
-    datasets, data_specs, is_phase3, min_disk_gib = get_mix_config(data_mix)
-    sp_url = resolve_selfplay_url()
-    existing_sp = DATA_DIR / "selfplay.data"
-
-    if is_phase3 and not sp_url and not existing_sp.exists():
-        raise RuntimeError(
-            f"DATA_MIX={data_mix!r} requires SELFPLAY_GDRIVE_ID, SELFPLAY_URL, or existing {existing_sp}"
-        )
-
-    print("\n=== 4. DATASET STAGING (NVMe) ===", flush=True)
-    check_free_disk_gib(Path("/content"), min_disk_gib)
-
-    if is_phase3:
-        if sp_url:
-            prepare_selfplay_dataset(sp_url)
-        else:
-            recs = verify_selfplay_data(existing_sp, env_opt("SELFPLAY_RAW_SHA256"))
-            print(f"[SP-DL] Using existing {existing_sp} ({recs:,} records)", flush=True)
-
-    if datasets:
-        download_datasets(datasets)
+        print("\n=== 4. WAITING FOR DATASET STAGING ===", flush=True)
+        dl_future.result()
     run_step("df -h /content", "df", interval=2.0)
 
     print("\n=== 5. CONFIGURE TRAINING ===", flush=True)
@@ -594,6 +595,7 @@ codegen-units = 1
     saved_re = re.compile(rf"Saved \[{re.escape(net_id)}-(\d+)\]")
     exported_sbs = set()
     pending_export = None
+    gpu_probed = False
     last_hb = time.time()
     last_prog = ""
     buf = ""
@@ -637,6 +639,20 @@ codegen-units = 1
                     ]) or re.search(r"superbatch \d+\s*\|\s*time", s):
                         print(s, flush=True)
                         last_hb = time.time()
+
+                    if not gpu_probed and f"superbatch {start_sb + 1} |" in s:
+                        gpu_probed = True
+                        try:
+                            nv = subprocess.run(
+                                ["nvidia-smi", "--query-gpu=utilization.gpu,utilization.memory,power.draw,temperature.gpu", "--format=csv,noheader"],
+                                capture_output=True, text=True, timeout=10,
+                            )
+                            if nv.returncode == 0 and nv.stdout.strip():
+                                msg = f"[GPU_UTIL] {nv.stdout.strip()}"
+                                print(msg, flush=True)
+                                lf.write(f"[{utc_now()}] {msg}\n")
+                        except Exception:
+                            pass
 
                     m_saved = saved_re.search(s)
                     if m_saved:

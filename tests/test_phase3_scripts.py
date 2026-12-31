@@ -141,6 +141,9 @@ class TestPhase3Scripts(unittest.TestCase):
         self.assertIn('env_opt("BATCH_QUEUE_SIZE", "128")', src)
         self.assertIn("gzip -1", src)
         self.assertIn("export_ex.submit", src)
+        self.assertIn("dl_ex.submit", src)
+        self.assertIn("[GPU_UTIL]", src)
+        self.assertNotIn('tar_env["GZIP"]', src)
 
 
 if __name__ == "__main__":

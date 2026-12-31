@@ -71,21 +71,21 @@ impl XorShift64 {
         x.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
 
-    fn next_f64(&mut self) -> f64 {
-        ((self.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
-    }
-
-    fn next_usize(&mut self, upper: usize) -> usize {
-        (self.next_u64() as usize) % upper
+    /// Lemire's fast ranged multiply: unbiased-enough, zero 64-bit integer division.
+    #[inline(always)]
+    fn next_usize_fast(&mut self, upper: usize) -> usize {
+        ((u128::from(self.next_u64()) * u128::from(upper as u64)) >> 64) as usize
     }
 }
 
 fn sf_quiet_filter(entry: &TrainingDataEntry) -> bool {
-    entry.ply >= 16
-        && !entry.pos.is_checked(entry.pos.side_to_move())
-        && entry.score.unsigned_abs() <= 10_000
+    // Cheap scalar checks first to skip the expensive is_checked() attack scan
+    // on skip-marked (32002), early-ply, promotion, and capture positions.
+    entry.score.unsigned_abs() <= 10_000
+        && entry.ply >= 16
         && entry.mv.mtype() == MoveType::Normal
         && entry.pos.piece_at(entry.mv.to()).piece_type() == PieceType::None
+        && !entry.pos.is_checked(entry.pos.side_to_move())
 }
 
 fn convert_to_bulletformat(entry: &TrainingDataEntry) -> ChessBoard {
@@ -169,8 +169,8 @@ fn spawn_binpack_source(
         'outer: while !stop.load(Ordering::Relaxed) {
             chunks.clear();
             let mut bytes_read = 0usize;
-            const MIN_BATCH_BYTES: usize = 1024 * 1024;
-            const MAX_CHUNKS: usize = 1024;
+            const MIN_BATCH_BYTES: usize = 4 * 1024 * 1024;
+            const MAX_CHUNKS: usize = 2048;
             while (chunks.len() < threads || bytes_read < MIN_BATCH_BYTES)
                 && chunks.len() < MAX_CHUNKS
             {
@@ -199,32 +199,48 @@ fn spawn_binpack_source(
             }
             decoded_any = true;
 
-            let group_size = chunks.len().div_ceil(threads).max(1);
-            let mut batch: Vec<ChessBoard> = Vec::new();
-            let batches: Vec<Vec<ChessBoard>> = thread::scope(|s| {
-                let mut handles = Vec::new();
-                for group in chunks.chunks(group_size) {
-                    handles.push(s.spawn(move || {
-                        let mut local = Vec::with_capacity(group.len() * 128);
-                        for c in group {
-                            let mut cr = ChunkReader::default();
-                            while cr.has_next(c) {
-                                let entry = cr.next(c);
-                                if sf_quiet_filter(&entry) {
-                                    local.push(convert_to_bulletformat(&entry));
+            let batch: Vec<ChessBoard> = if threads <= 1 || chunks.len() == 1 {
+                let mut local = Vec::with_capacity(chunks.len() * 128);
+                for c in &chunks {
+                    let mut cr = ChunkReader::default();
+                    while cr.has_next(c) {
+                        let entry = cr.next(c);
+                        if sf_quiet_filter(&entry) {
+                            local.push(convert_to_bulletformat(&entry));
+                        }
+                    }
+                }
+                local
+            } else {
+                let group_size = chunks.len().div_ceil(threads).max(1);
+                let batches: Vec<Vec<ChessBoard>> = thread::scope(|s| {
+                    let mut handles = Vec::new();
+                    for group in chunks.chunks(group_size) {
+                        handles.push(s.spawn(move || {
+                            let mut local = Vec::with_capacity(group.len() * 128);
+                            for c in group {
+                                let mut cr = ChunkReader::default();
+                                while cr.has_next(c) {
+                                    let entry = cr.next(c);
+                                    if sf_quiet_filter(&entry) {
+                                        local.push(convert_to_bulletformat(&entry));
+                                    }
                                 }
                             }
-                        }
-                        local
-                    }));
+                            local
+                        }));
+                    }
+                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                });
+                let total_recs: usize = batches.iter().map(|v| v.len()).sum();
+                let mut it = batches.into_iter();
+                let mut acc = it.next().unwrap_or_default();
+                acc.reserve(total_recs.saturating_sub(acc.len()));
+                for mut v in it {
+                    acc.append(&mut v);
                 }
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
-            });
-            let total_recs: usize = batches.iter().map(|v| v.len()).sum();
-            batch.reserve(total_recs);
-            for mut v in batches {
-                batch.append(&mut v);
-            }
+                acc
+            };
             if !batch.is_empty() {
                 if tx.send(batch).is_err() {
                     break 'outer;
@@ -297,9 +313,74 @@ fn allocate_source_threads(sources: &[DataSource], total_threads: usize) -> Vec<
         .collect()
 }
 
-fn parallel_shuffle_buckets(buckets: &mut [Vec<ChessBoard>], seed: u64, out: &mut Vec<ChessBoard>) {
+const SOURCE_LUT_BITS: u32 = 12;
+const SOURCE_LUT_LEN: usize = 1 << SOURCE_LUT_BITS; // 4096
+const SOURCE_LUT_MASK: u64 = (SOURCE_LUT_LEN - 1) as u64;
+
+enum SourcePicker {
+    Lut(Box<[u8; SOURCE_LUT_LEN]>),
+    Cdf(Vec<u64>),
+}
+
+impl SourcePicker {
+    fn new(weights: &[f64]) -> Self {
+        let total_w: f64 = weights.iter().sum();
+        let can_lut = weights.len() <= 256
+            && weights.iter().all(|&w| (w / total_w) >= 0.005);
+        if can_lut {
+            let mut lut = Box::new([0u8; SOURCE_LUT_LEN]);
+            let mut acc = 0.0;
+            let mut cur = 0usize;
+            for (idx, &w) in weights.iter().enumerate() {
+                acc += w / total_w;
+                let end = if idx + 1 == weights.len() {
+                    SOURCE_LUT_LEN
+                } else {
+                    (acc * SOURCE_LUT_LEN as f64).round() as usize
+                }
+                .clamp(cur, SOURCE_LUT_LEN);
+                for slot in &mut lut[cur..end] {
+                    *slot = idx as u8;
+                }
+                cur = end;
+            }
+            for slot in &mut lut[cur..] {
+                *slot = (weights.len() - 1) as u8;
+            }
+            Self::Lut(lut)
+        } else {
+            let mut cdf = Vec::with_capacity(weights.len());
+            let mut acc = 0.0;
+            for (idx, &w) in weights.iter().enumerate() {
+                acc += w / total_w;
+                let thr = if idx + 1 == weights.len() {
+                    u64::MAX
+                } else {
+                    (acc * (u64::MAX as f64)) as u64
+                };
+                cdf.push(thr);
+            }
+            Self::Cdf(cdf)
+        }
+    }
+
+    #[inline(always)]
+    fn pick(&self, r: u64) -> usize {
+        match self {
+            Self::Lut(lut) => lut[(r & SOURCE_LUT_MASK) as usize] as usize,
+            Self::Cdf(cdf) => {
+                let mut i = 0;
+                while i + 1 < cdf.len() && r > cdf[i] {
+                    i += 1;
+                }
+                i
+            }
+        }
+    }
+}
+
+fn parallel_shuffle_buckets_in_place(buckets: &mut [Vec<ChessBoard>], seed: u64) {
     let n_buckets = buckets.len().max(1);
-    let total: usize = buckets.iter().map(|b| b.len()).sum();
     let chunk_size = n_buckets.div_ceil(8).max(1);
 
     thread::scope(|s| {
@@ -312,7 +393,7 @@ fn parallel_shuffle_buckets(buckets: &mut [Vec<ChessBoard>], seed: u64, out: &mu
                         seed.wrapping_add((b_idx as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
                     );
                     for i in (1..bucket.len()).rev() {
-                        let j = rng.next_usize(i + 1);
+                        let j = rng.next_usize_fast(i + 1);
                         bucket.swap(i, j);
                     }
                 }
@@ -322,12 +403,6 @@ fn parallel_shuffle_buckets(buckets: &mut [Vec<ChessBoard>], seed: u64, out: &mu
             h.join().unwrap();
         }
     });
-
-    out.clear();
-    out.reserve(total.saturating_sub(out.capacity()));
-    for bucket in buckets.iter_mut() {
-        out.append(bucket);
-    }
 }
 
 impl DataReader<ChessBoard> for MixedDataLoader {
@@ -338,24 +413,27 @@ impl DataReader<ChessBoard> for MixedDataLoader {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_mixer = stop.clone();
 
-        let (out_tx, out_rx) = mpsc::sync_channel::<Vec<ChessBoard>>(2);
-        let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<ChessBoard>>(4);
+        let num_buckets = (threads.max(2) * 2).next_power_of_two().clamp(4, 32);
+        let bucket_mask = (num_buckets - 1) as u64;
+        let mean_per_bucket = buffer_size.div_ceil(num_buckets);
+        let bucket_cap = mean_per_bucket + (mean_per_bucket / 16).max(256);
+        let make_buckets = || -> Vec<Vec<ChessBoard>> {
+            (0..num_buckets)
+                .map(|_| Vec::with_capacity(bucket_cap))
+                .collect()
+        };
+
+        // Pass shuffled L3-hot bucket Vecs directly without concatenating into a 256 MB flat Vec.
+        let (out_tx, out_rx) = mpsc::sync_channel::<Vec<Vec<ChessBoard>>>(2);
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<Vec<ChessBoard>>>(4);
         for _ in 0..3 {
-            let _ = recycle_tx.send(Vec::with_capacity(buffer_size));
+            let _ = recycle_tx.send(make_buckets());
         }
 
         let mixer_handle = thread::spawn(move || {
             let n_src = sources.len();
-            let total_w: f64 = sources.iter().map(|s| s.weight).sum();
-            let mut cdf = Vec::with_capacity(n_src);
-            let mut acc = 0.0;
-            for s in &sources {
-                acc += s.weight / total_w;
-                cdf.push(acc);
-            }
-            if let Some(last) = cdf.last_mut() {
-                *last = 1.0;
-            }
+            let weights: Vec<f64> = sources.iter().map(|s| s.weight).collect();
+            let picker = SourcePicker::new(&weights);
 
             let src_threads = allocate_source_threads(&sources, threads);
             let mut rxs = Vec::with_capacity(n_src);
@@ -372,12 +450,6 @@ impl DataReader<ChessBoard> for MixedDataLoader {
             let mut queues: Vec<Vec<ChessBoard>> = vec![Vec::new(); n_src];
             let mut cursors: Vec<usize> = vec![0; n_src];
 
-            let num_buckets = (threads.max(2) * 2).clamp(4, 32);
-            let bucket_cap = buffer_size.div_ceil(num_buckets) + 64;
-            let mut buckets: Vec<Vec<ChessBoard>> = (0..num_buckets)
-                .map(|_| Vec::with_capacity(bucket_cap))
-                .collect();
-
             let seed = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_nanos() as u64)
@@ -385,6 +457,7 @@ impl DataReader<ChessBoard> for MixedDataLoader {
             let mut rng = XorShift64::new(seed);
 
             while !stop_mixer.load(Ordering::Relaxed) {
+                let mut buckets = recycle_rx.try_recv().unwrap_or_else(|_| make_buckets());
                 for b in &mut buckets {
                     b.clear();
                 }
@@ -392,11 +465,8 @@ impl DataReader<ChessBoard> for MixedDataLoader {
                     if stop_mixer.load(Ordering::Relaxed) {
                         return;
                     }
-                    let u = rng.next_f64();
-                    let mut idx = 0;
-                    while idx + 1 < n_src && u > cdf[idx] {
-                        idx += 1;
-                    }
+                    let r = rng.next_u64();
+                    let idx = picker.pick(r);
                     if cursors[idx] >= queues[idx].len() {
                         match rxs[idx].recv() {
                             Ok(next) => {
@@ -406,26 +476,29 @@ impl DataReader<ChessBoard> for MixedDataLoader {
                             Err(_) => return,
                         }
                     }
-                    let b_idx = rng.next_usize(num_buckets);
+                    let b_idx = ((r >> SOURCE_LUT_BITS) & bucket_mask) as usize;
                     buckets[b_idx].push(queues[idx][cursors[idx]]);
                     cursors[idx] += 1;
                 }
 
-                let mut buf = recycle_rx
-                    .try_recv()
-                    .unwrap_or_else(|_| Vec::with_capacity(buffer_size));
                 let b_seed = rng.next_u64();
-                parallel_shuffle_buckets(&mut buckets, b_seed, &mut buf);
+                parallel_shuffle_buckets_in_place(&mut buckets, b_seed);
 
-                if out_tx.send(buf).is_err() {
+                if out_tx.send(buckets).is_err() {
                     break;
                 }
             }
         });
 
-        while let Ok(shuffle_buf) = out_rx.recv() {
-            let done = f(&shuffle_buf);
-            let _ = recycle_tx.try_send(shuffle_buf);
+        while let Ok(buckets) = out_rx.recv() {
+            let mut done = false;
+            for b in &buckets {
+                if !b.is_empty() && f(b) {
+                    done = true;
+                    break;
+                }
+            }
+            let _ = recycle_tx.try_send(buckets);
             if done {
                 stop.store(true, Ordering::Relaxed);
                 break;
