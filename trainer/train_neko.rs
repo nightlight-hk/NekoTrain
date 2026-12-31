@@ -160,7 +160,8 @@ fn spawn_binpack_source(
     tx: mpsc::SyncSender<Vec<ChessBoard>>,
 ) {
     thread::spawn(move || {
-        let mut reader = BufReader::new(File::open(&path).expect("open binpack failed"));
+        const IO_BUF_BYTES: usize = 4 * 1024 * 1024;
+        let mut reader = BufReader::with_capacity(IO_BUF_BYTES, File::open(&path).expect("open binpack failed"));
         let mut chunks: Vec<Vec<u8>> = Vec::with_capacity(threads);
         let mut chunk = Vec::new();
         let mut decoded_any = false;
@@ -183,7 +184,10 @@ fn spawn_binpack_source(
                             if !decoded_any {
                                 panic!("Binpack yielded zero valid chunks: {path}");
                             }
-                            reader = BufReader::new(File::open(&path).expect("reopen binpack failed"));
+                            reader = BufReader::with_capacity(
+                                IO_BUF_BYTES,
+                                File::open(&path).expect("reopen binpack failed"),
+                            );
                         }
                         break;
                     }
@@ -201,7 +205,7 @@ fn spawn_binpack_source(
                 let mut handles = Vec::new();
                 for group in chunks.chunks(group_size) {
                     handles.push(s.spawn(move || {
-                        let mut local = Vec::new();
+                        let mut local = Vec::with_capacity(group.len() * 128);
                         for c in group {
                             let mut cr = ChunkReader::default();
                             while cr.has_next(c) {
@@ -216,6 +220,8 @@ fn spawn_binpack_source(
                 }
                 handles.into_iter().map(|h| h.join().unwrap()).collect()
             });
+            let total_recs: usize = batches.iter().map(|v| v.len()).sum();
+            batch.reserve(total_recs);
             for mut v in batches {
                 batch.append(&mut v);
             }
@@ -234,14 +240,20 @@ fn spawn_bullet_data_source(
     tx: mpsc::SyncSender<Vec<ChessBoard>>,
 ) {
     thread::spawn(move || {
-        const CHUNK_RECS: usize = 32_768;
+        const CHUNK_RECS: usize = 65_536; // 2 MiB per chunk (zero extra copy)
+        const IO_BUF_BYTES: usize = 4 * 1024 * 1024;
         let rec_bytes = std::mem::size_of::<ChessBoard>();
-        let mut raw = vec![0u8; CHUNK_RECS * rec_bytes];
-        let mut reader = BufReader::new(File::open(&path).expect("open .data failed"));
+        assert_eq!(rec_bytes, 32);
+        let mut reader = BufReader::with_capacity(IO_BUF_BYTES, File::open(&path).expect("open .data failed"));
 
         while !stop.load(Ordering::Relaxed) {
+            let mut batch = vec![ChessBoard::default(); CHUNK_RECS];
+            let byte_cap = CHUNK_RECS * rec_bytes;
+            let raw = unsafe {
+                std::slice::from_raw_parts_mut(batch.as_mut_ptr().cast::<u8>(), byte_cap)
+            };
             let mut filled = 0usize;
-            while filled < raw.len() {
+            while filled < byte_cap {
                 match reader.read(&mut raw[filled..]) {
                     Ok(0) => break,
                     Ok(n) => filled += n,
@@ -250,22 +262,72 @@ fn spawn_bullet_data_source(
             }
             let recs = filled / rec_bytes;
             if recs == 0 {
-                reader = BufReader::new(File::open(&path).expect("reopen .data failed"));
+                reader = BufReader::with_capacity(
+                    IO_BUF_BYTES,
+                    File::open(&path).expect("reopen .data failed"),
+                );
                 continue;
             }
-            let mut batch = vec![ChessBoard::default(); recs];
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    raw.as_ptr(),
-                    batch.as_mut_ptr().cast::<u8>(),
-                    recs * rec_bytes,
-                );
-            }
+            batch.truncate(recs);
             if tx.send(batch).is_err() {
                 break;
             }
         }
     });
+}
+
+fn allocate_source_threads(sources: &[DataSource], total_threads: usize) -> Vec<usize> {
+    let bullet_count = sources.iter().filter(|s| s.is_bullet).count();
+    let binpack_total_w: f64 = sources.iter().filter(|s| !s.is_bullet).map(|s| s.weight).sum();
+    // Reserve minimal threads for zero-copy .data readers so .binpack decoders get the CPU budget.
+    let binpack_budget = total_threads.saturating_sub(bullet_count.min(2)).max(1);
+    sources
+        .iter()
+        .map(|s| {
+            if s.is_bullet {
+                1
+            } else if binpack_total_w > 0.0 {
+                ((binpack_budget as f64) * (s.weight / binpack_total_w))
+                    .round()
+                    .max(1.0) as usize
+            } else {
+                1
+            }
+        })
+        .collect()
+}
+
+fn parallel_shuffle_buckets(buckets: &mut [Vec<ChessBoard>], seed: u64, out: &mut Vec<ChessBoard>) {
+    let n_buckets = buckets.len().max(1);
+    let total: usize = buckets.iter().map(|b| b.len()).sum();
+    let chunk_size = n_buckets.div_ceil(8).max(1);
+
+    thread::scope(|s| {
+        let mut handles = Vec::new();
+        for (chunk_idx, slice) in buckets.chunks_mut(chunk_size).enumerate() {
+            handles.push(s.spawn(move || {
+                for (offset, bucket) in slice.iter_mut().enumerate() {
+                    let b_idx = chunk_idx * chunk_size + offset;
+                    let mut rng = XorShift64::new(
+                        seed.wrapping_add((b_idx as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                    );
+                    for i in (1..bucket.len()).rev() {
+                        let j = rng.next_usize(i + 1);
+                        bucket.swap(i, j);
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+
+    out.clear();
+    out.reserve(total.saturating_sub(out.capacity()));
+    for bucket in buckets.iter_mut() {
+        out.append(bucket);
+    }
 }
 
 impl DataReader<ChessBoard> for MixedDataLoader {
@@ -277,6 +339,10 @@ impl DataReader<ChessBoard> for MixedDataLoader {
         let stop_mixer = stop.clone();
 
         let (out_tx, out_rx) = mpsc::sync_channel::<Vec<ChessBoard>>(2);
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<ChessBoard>>(4);
+        for _ in 0..3 {
+            let _ = recycle_tx.send(Vec::with_capacity(buffer_size));
+        }
 
         let mixer_handle = thread::spawn(move || {
             let n_src = sources.len();
@@ -291,21 +357,26 @@ impl DataReader<ChessBoard> for MixedDataLoader {
                 *last = 1.0;
             }
 
+            let src_threads = allocate_source_threads(&sources, threads);
             let mut rxs = Vec::with_capacity(n_src);
-            for s in &sources {
-                let src_threads =
-                    ((threads as f64) * (s.weight / total_w)).round().max(1.0) as usize;
-                let (tx, rx) = mpsc::sync_channel::<Vec<ChessBoard>>(8);
+            for (s, st) in sources.iter().zip(src_threads.iter().copied()) {
+                let (tx, rx) = mpsc::sync_channel::<Vec<ChessBoard>>(16);
                 if s.is_bullet {
                     spawn_bullet_data_source(s.path.clone(), stop_mixer.clone(), tx);
                 } else {
-                    spawn_binpack_source(s.path.clone(), src_threads, stop_mixer.clone(), tx);
+                    spawn_binpack_source(s.path.clone(), st, stop_mixer.clone(), tx);
                 }
                 rxs.push(rx);
             }
 
             let mut queues: Vec<Vec<ChessBoard>> = vec![Vec::new(); n_src];
             let mut cursors: Vec<usize> = vec![0; n_src];
+
+            let num_buckets = (threads.max(2) * 2).clamp(4, 32);
+            let bucket_cap = buffer_size.div_ceil(num_buckets) + 64;
+            let mut buckets: Vec<Vec<ChessBoard>> = (0..num_buckets)
+                .map(|_| Vec::with_capacity(bucket_cap))
+                .collect();
 
             let seed = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -314,8 +385,10 @@ impl DataReader<ChessBoard> for MixedDataLoader {
             let mut rng = XorShift64::new(seed);
 
             while !stop_mixer.load(Ordering::Relaxed) {
-                let mut buf = Vec::with_capacity(buffer_size);
-                while buf.len() < buffer_size {
+                for b in &mut buckets {
+                    b.clear();
+                }
+                for _ in 0..buffer_size {
                     if stop_mixer.load(Ordering::Relaxed) {
                         return;
                     }
@@ -333,15 +406,16 @@ impl DataReader<ChessBoard> for MixedDataLoader {
                             Err(_) => return,
                         }
                     }
-                    buf.push(queues[idx][cursors[idx]]);
+                    let b_idx = rng.next_usize(num_buckets);
+                    buckets[b_idx].push(queues[idx][cursors[idx]]);
                     cursors[idx] += 1;
                 }
 
-                // Fisher-Yates shuffle before emitting
-                for i in (1..buf.len()).rev() {
-                    let j = rng.next_usize(i + 1);
-                    buf.swap(i, j);
-                }
+                let mut buf = recycle_rx
+                    .try_recv()
+                    .unwrap_or_else(|_| Vec::with_capacity(buffer_size));
+                let b_seed = rng.next_u64();
+                parallel_shuffle_buckets(&mut buckets, b_seed, &mut buf);
 
                 if out_tx.send(buf).is_err() {
                     break;
@@ -350,7 +424,9 @@ impl DataReader<ChessBoard> for MixedDataLoader {
         });
 
         while let Ok(shuffle_buf) = out_rx.recv() {
-            if f(&shuffle_buf) {
+            let done = f(&shuffle_buf);
+            let _ = recycle_tx.try_send(shuffle_buf);
+            if done {
                 stop.store(true, Ordering::Relaxed);
                 break;
             }
@@ -433,7 +509,8 @@ fn main() {
     let wdl_end: f32 = env_or("WDL_END", 0.50);
     let save_rate: usize = env_or("SAVE_RATE", 20);
     let threads: usize = env_or("THREADS", 4);
-    let buf_mb: usize = env_or("BUF_MB", 1024);
+    let buf_mb: usize = env_or("BUF_MB", 256);
+    let batch_queue_size: usize = env_or("BATCH_QUEUE_SIZE", 128);
     let eval_fens: bool = env_or("EVAL_FENS", 0usize) != 0;
 
     const NUM_OUTPUT_BUCKETS: usize = 8;
@@ -521,7 +598,7 @@ fn main() {
         threads,
         test_set: None,
         output_directory: &out_dir,
-        batch_queue_size: 64,
+        batch_queue_size,
     };
 
     let loader = MixedDataLoader::new(sources, buf_mb, threads);

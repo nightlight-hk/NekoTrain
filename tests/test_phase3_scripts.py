@@ -132,6 +132,16 @@ class TestPhase3Scripts(unittest.TestCase):
             args = local_train.parse_args()
         self.assertIn("DATA_MIX=phase3_bt6", local_train.build_env_flags(args))
 
+    def test_colab_optimizations_present(self):
+        src = (ROOT / "scripts" / "colab_train.py").read_text(encoding="utf-8")
+        self.assertIn('"-T0"', src)
+        self.assertIn("target-cpu=native", src)
+        self.assertIn('lto = "thin"', src)
+        self.assertIn('env_opt("BUF_MB", "256")', src)
+        self.assertIn('env_opt("BATCH_QUEUE_SIZE", "128")', src)
+        self.assertIn("gzip -1", src)
+        self.assertIn("export_ex.submit", src)
+
 
 if __name__ == "__main__":
     unittest.main()

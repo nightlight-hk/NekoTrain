@@ -264,8 +264,8 @@ def prepare_selfplay_dataset(url: str) -> Path:
     if fmt == "zst":
         if shutil.which("zstd") is None:
             run_step("apt-get update -qq && apt-get install -y -qq zstd", "zstd_install", interval=5.0)
-        print(f"[SP-DL] Decompressing {dl_path.name} -> {tmp_data.name} (removing archive)...", flush=True)
-        subprocess.run(["zstd", "-d", "-f", "--rm", str(dl_path), "-o", str(tmp_data)], check=True)
+        print(f"[SP-DL] Decompressing {dl_path.name} -> {tmp_data.name} (multi-threaded, removing archive)...", flush=True)
+        subprocess.run(["zstd", "-d", "-T0", "-f", "--rm", str(dl_path), "-o", str(tmp_data)], check=True)
     elif fmt == "gz":
         print(f"[SP-DL] Decompressing {dl_path.name} -> {tmp_data.name}...", flush=True)
         with tmp_data.open("wb") as out_f:
@@ -372,9 +372,12 @@ def export_checkpoint(sb_dir: Path, sb: int, is_final: bool = False):
 
     tgz_dst = Path("/content/final_ckpt.tar.gz") if is_final else Path("/content/latest_ckpt.tar.gz")
     tgz_tmp = tgz_dst.with_suffix(".gz.tmp")
+    tar_env = os.environ.copy()
+    tar_env["GZIP"] = "-1"
     subprocess.run(
-        ["tar", "--exclude=raw.bin", "-czf", str(tgz_tmp), "-C", str(sb_dir.parent), sb_dir.name],
+        ["tar", "--exclude=raw.bin", "-I", "gzip -1", "-cf", str(tgz_tmp), "-C", str(sb_dir.parent), sb_dir.name],
         check=True,
+        env=tar_env,
     )
     os.replace(tgz_tmp, tgz_dst)
     if not is_final:
@@ -475,11 +478,18 @@ bullet_lib = { path = "/content/bullet/crates/bullet_lib", features = ["cuda"] }
 bullet-trainer = { path = "/content/bullet/crates/trainer", features = ["cuda"] }
 bulletformat = "1.8.0"
 sfbinpack = "0.6.4"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
 """
     (TRAINER_DIR / "Cargo.toml").write_text(cargo_toml)
     shutil.copy2(WORK / "train_neko.rs", TRAINER_DIR / "src" / "main.rs")
     if Path("/usr/local/cuda").exists() and "CUDA_PATH" not in env:
         env["CUDA_PATH"] = "/usr/local/cuda"
+    existing_rf = env.get("RUSTFLAGS", "").strip()
+    env["RUSTFLAGS"] = f"{existing_rf} -C target-cpu=native".strip()
     t_b0 = time.time()
     run_step("cargo build --release", "cargo", env=env, cwd=TRAINER_DIR)
     print(f"[BUILD] finished in {time.time() - t_b0:.1f}s", flush=True)
@@ -541,7 +551,8 @@ sfbinpack = "0.6.4"
     batches_per_sb = env_opt("BATCHES_PER_SB", "6104")
 
     threads = max(4, min(12, ncpu))
-    buf_mb = 512
+    buf_mb = int(env_opt("BUF_MB", "256"))
+    batch_queue_size = env_opt("BATCH_QUEUE_SIZE", "128")
 
     CKPT_DIR.mkdir(parents=True, exist_ok=True)
     DONE_FILE.unlink(missing_ok=True)
@@ -564,13 +575,14 @@ sfbinpack = "0.6.4"
         "SAVE_RATE": str(save_rate),
         "THREADS": str(threads),
         "BUF_MB": str(buf_mb),
+        "BATCH_QUEUE_SIZE": str(batch_queue_size),
         "EVAL_FENS": "1",
     })
     if resume_path:
         train_env["RESUME_PATH"] = resume_path
 
     print(
-        f"NET_ID={net_id} GPU={gpu_info} THREADS={threads} BUF_MB={buf_mb} "
+        f"NET_ID={net_id} GPU={gpu_info} THREADS={threads} BUF_MB={buf_mb} Q={batch_queue_size} "
         f"SB={start_sb}..{end_sb}/{final_sb} LR={init_lr}->{final_lr} "
         f"WDL={wdl_start}->{wdl_end} SAVE_RATE={save_rate} MIX={data_mix}",
         flush=True,
@@ -581,11 +593,12 @@ sfbinpack = "0.6.4"
     print("\n=== 6. TRAINING ===", flush=True)
     saved_re = re.compile(rf"Saved \[{re.escape(net_id)}-(\d+)\]")
     exported_sbs = set()
+    pending_export = None
     last_hb = time.time()
     last_prog = ""
     buf = ""
 
-    with TRAIN_LOG.open("w", encoding="utf-8", buffering=1) as lf:
+    with ThreadPoolExecutor(max_workers=1) as export_ex, TRAIN_LOG.open("w", encoding="utf-8", buffering=1) as lf:
         lf.write(f"[{utc_now()}] Starting neko_trainer {net_id} SB={start_sb}..{end_sb}/{final_sb}...\n")
         proc = subprocess.Popen(
             [str(TRAINER_DIR / "target/release/neko_trainer")],
@@ -630,7 +643,11 @@ sfbinpack = "0.6.4"
                         sb_num = int(m_saved.group(1))
                         if sb_num != end_sb and sb_num not in exported_sbs:
                             exported_sbs.add(sb_num)
-                            export_checkpoint(CKPT_DIR / f"{net_id}-{sb_num}", sb_num, is_final=False)
+                            if pending_export is not None:
+                                pending_export.result()
+                            pending_export = export_ex.submit(
+                                export_checkpoint, CKPT_DIR / f"{net_id}-{sb_num}", sb_num, False
+                            )
             else:
                 if proc.poll() is not None:
                     if buf.strip():
@@ -645,6 +662,8 @@ sfbinpack = "0.6.4"
                 last_hb = time.time()
 
         rc = proc.wait()
+        if pending_export is not None:
+            pending_export.result()
         lf.write(f"[{utc_now()}] neko_trainer exited rc={rc}\n")
 
     if rc != 0:

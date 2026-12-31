@@ -41,7 +41,8 @@ NekoTrain/
 │   ├── phase0_download.py      # Downloads official Stockfish .binpack files to Google Drive
 │   └── smoke_test.py           # End-to-end Bullet <-> C++ SIMD eval equivalence smoke test
 ├── tests/
-│   └── test_export_neko.py     # Unit tests for NEKO v1 exporter and runner dry-run
+│   ├── test_export_neko.py     # Unit tests for NEKO v1 exporter and runner dry-run
+│   └── test_phase3_scripts.py  # Unit tests for Phase 3 self-play staging & BT6 mix
 └── .github/workflows/ci.yml    # Cross-platform CI (Ubuntu + Windows)
 ```
 
@@ -106,7 +107,21 @@ python scripts/local_train.py --gpu auto --net-id nekochess_phase2 --data-mix ph
   --init-lr 0.0002 --final-lr 0.000005 \
   --wdl-start 0.30 --wdl-end 0.35 \
   --resume checkpoints/nekochess_phase1_sb480_ckpt.tar.gz
+
+# Phase 3 BT6 Tier-1 mix (60% BT6 / 15% wrongIsRight / 15% T80 / 10% v2.3 self-play)
+python scripts/local_train.py --gpu auto --net-id nekochess_phase3_bt6 --data-mix phase3_bt6 \
+  --start-sb 1 --end-sb 120 --final-sb 120 \
+  --init-lr 0.0002 --final-lr 0.000005 \
+  --wdl-start 0.25 --wdl-end 0.35 \
+  --resume checkpoints/nekochess_phase2_clean_final_ckpt.tar.gz \
+  --selfplay-gdrive-id <DRIVE_FILE_ID> --selfplay-format zst
 ```
+
+### Performance Optimizations
+- **4 MiB `BufReader` + zero-copy `.data` reads** (65,536-record chunks read straight into `Vec<ChessBoard>`)
+- **Binpack-dedicated thread budgeting** (`.data` readers use 1 thread so `.binpack` decoders keep the CPU budget)
+- **Parallel L3-friendly bucket shuffle + buffer recycling** (`BUF_MB=256`, `BATCH_QUEUE_SIZE=128`, eliminates repeated 512 MB page-fault storms)
+- **Native release builds on Colab** (`RUSTFLAGS="-C target-cpu=native"`, `lto = "thin"`, `codegen-units = 1`), multi-threaded `zstd -d -T0`, and background `gzip -1` checkpoint archiving
 
 `local_train.py` keeps the Colab WebSocket alive, downloads checkpoints periodically, recovers via HTTP polling after transient disconnects, validates `RESUME_PATH` SHA-256 on upload, and always stops the VM on exit (`Ctrl+C`, error, or completion).
 

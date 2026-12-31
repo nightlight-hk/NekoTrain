@@ -11,3 +11,8 @@ bullet_lib = { path = "/path/to/bullet/crates/bullet_lib", features = ["cuda"] }
 bullet-trainer = { path = "/path/to/bullet/crates/trainer", features = ["cuda"] }
 bulletformat = "1.8.0"
 sfbinpack = "0.6.4"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
