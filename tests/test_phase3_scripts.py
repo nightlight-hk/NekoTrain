@@ -285,6 +285,34 @@ class TestPhase3Scripts(unittest.TestCase):
         self.assertEqual(env_dict["HL_SIZE"], "2048")
         self.assertEqual(env_dict["DATA_MIX"], "v3_phase1")
 
+    def test_colab_notebook_valid_and_local_cli_defaults(self):
+        nb_path = ROOT / "notebooks" / "nekochess_colab_train.ipynb"
+        self.assertTrue(nb_path.exists())
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        self.assertEqual(nb.get("nbformat"), 4)
+        code_cells = [c for c in nb.get("cells", []) if c.get("cell_type") == "code"]
+        self.assertEqual(len(code_cells), 3)
+        joined = []
+        for idx, cell in enumerate(code_cells):
+            src = "".join(cell["source"])
+            compile(src, f"{nb_path.name}#cell{idx}", "exec")
+            joined.append(src)
+        all_src = "\n".join(joined)
+        for token in ("HL_SIZE = 2048", 'DATA_MIX = "v3_phase1"', "train_bundle.tar.gz", "train_env.json", "runtime.unassign()"):
+            self.assertIn(token, all_src)
+
+        with mock.patch.object(sys, "argv", ["local_train.py"]):
+            args = local_train.parse_args()
+        self.assertEqual(args.gpu, "T4-hm")
+        self.assertFalse(args.public_api)
+
+        with mock.patch.object(sys, "argv", ["local_train.py", "--public-api"]):
+            args_pub = local_train.parse_args()
+        self.assertTrue(args_pub.public_api)
+        with mock.patch.object(local_train, "USE_PUBLIC_API", True):
+            cmd, _ = local_train.colab_cmd(["sessions"])
+            self.assertEqual(cmd, ["colab", "--public-api", "sessions"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -33,6 +33,7 @@ EXPORT_PY = ROOT / "scripts" / "export_neko.py"
 REMOTE_SCRIPT = ROOT / "scripts" / "colab_train.py"
 BUNDLE_PATH = ROOT / "temp" / "train_bundle.tar.gz"
 EXPECTED_NEKO_BYTES = 15_763_512
+USE_PUBLIC_API = False
 
 
 def expected_neko_bytes(hl_size: int = 1024) -> int:
@@ -43,7 +44,8 @@ def colab_cmd(args: list[str], extra_env: dict | None = None):
     env = os.environ.copy()
     if extra_env:
         env.update(extra_env)
-    return ["colab", *args], env
+    prefix = ["colab", "--public-api"] if USE_PUBLIC_API else ["colab"]
+    return [*prefix, *args], env
 
 
 def run_colab(args: list[str], timeout: float | None = 60, extra_env: dict | None = None, check: bool = False):
@@ -73,6 +75,11 @@ def pack_bundle() -> Path:
 
 def provision_vm(session: str, gpu_choice: str) -> str:
     if gpu_choice == "auto":
+        print(
+            "[PROVISION NOTE] google-colab-cli #282/#292 often hits HTTP 503 timeouts on L4/A100 via /tun/m/assign. "
+            "For L4/A100, prefer the Web UI notebook: notebooks/nekochess_colab_train.ipynb (or try --public-api).",
+            flush=True,
+        )
         candidates = [
             ("L4", ["new", "-s", session, "--gpu", "L4"], 35),
             ("A100", ["new", "-s", session, "--gpu", "A100"], 35),
@@ -653,7 +660,8 @@ def build_env_flags(args) -> list[str]:
 def parse_args():
     ap = argparse.ArgumentParser(description="Run NekoChess NNUE training on Colab via the colab CLI.")
     ap.add_argument("--session", default="phase1")
-    ap.add_argument("--gpu", default="auto", help="auto (L4->A100->T4-hm), L4, A100, or T4-hm")
+    ap.add_argument("--gpu", default="T4-hm", help="T4-hm (default; reliable via CLI), L4, A100, or auto (L4->A100->T4-hm; prefer Web UI notebook for L4/A100)")
+    ap.add_argument("--public-api", action="store_true", help="Pass --public-api to colab CLI to use colaboratory.googleapis.com instead of legacy /tun/m/assign")
     ap.add_argument("--net-id", default="nekochess_phase1")
     ap.add_argument("--hl-size", type=int, default=1024, help="NNUE hidden layer size per perspective (1024 or 2048)")
     ap.add_argument("--data-mix", default="phase1",
@@ -679,7 +687,9 @@ def parse_args():
 
 
 def main():
+    global USE_PUBLIC_API
     args = parse_args()
+    USE_PUBLIC_API = bool(args.public_api)
     args.out_dir.mkdir(parents=True, exist_ok=True)
     if args.resume and not args.resume.exists():
         raise FileNotFoundError(f"Resume checkpoint not found: {args.resume}")

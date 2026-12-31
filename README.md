@@ -92,29 +92,31 @@ Export the checkpoint to `.neko`:
 python3 scripts/export_neko.py checkpoints/nekochess_phase1-480/quantised.bin nekochess.neko
 ```
 
-### 2. Run on Google Colab (via `colab` CLI)
+### 2. Run on Google Colab (Web UI — Recommended for A100 / L4)
+
+Open [`notebooks/nekochess_colab_train.ipynb`](https://colab.research.google.com/github/nightlight-hk/NekoTrain/blob/main/notebooks/nekochess_colab_train.ipynb) in Google Colab, select **A100** or **L4**, and click **Runtime → Run all**. Checkpoints sync automatically to Google Drive every `SAVE_RATE` superbatches and the runtime auto-unassigns on exit. (This avoids the `google-colab-cli` `/tun/m/assign` HTTP 503 bug affecting L4/A100 CLI provisioning.)
+
+### 3. Run on Google Colab (via `colab` CLI — Default `T4-hm`)
 
 ```bash
 # Dry-run: verify bundling & env flags without touching Colab
 python scripts/local_train.py --dry-run
 
-# Phase 1 (clean 75% DFRC / 25% test80 default)
-python scripts/local_train.py --gpu auto --net-id nekochess_phase1 --data-mix phase1
+# Phase 1 (clean 75% DFRC / 25% test80 default; pass --public-api to test colaboratory.googleapis.com)
+python scripts/local_train.py --gpu T4-hm --net-id nekochess_phase1 --data-mix phase1
 
 # Phase 2 specialization (80% test80 / 20% DFRC), resuming from a Phase 1 checkpoint
-python scripts/local_train.py --gpu auto --net-id nekochess_phase2 --data-mix phase2 \
+python scripts/local_train.py --gpu T4-hm --net-id nekochess_phase2 --data-mix phase2 \
   --start-sb 1 --end-sb 120 --final-sb 120 \
   --init-lr 0.0002 --final-lr 0.000005 \
   --wdl-start 0.30 --wdl-end 0.35 \
   --resume checkpoints/nekochess_phase1_sb480_ckpt.tar.gz
 
-# Phase 3 BT6 Tier-1 mix (60% BT6 / 15% wrongIsRight / 15% T80 / 10% v2.3 self-play)
-python scripts/local_train.py --gpu auto --net-id nekochess_phase3_bt6 --data-mix phase3_bt6 \
-  --start-sb 1 --end-sb 120 --final-sb 120 \
-  --init-lr 0.0002 --final-lr 0.000005 \
-  --wdl-start 0.25 --wdl-end 0.35 \
-  --resume checkpoints/nekochess_phase2_clean_final_ckpt.tar.gz \
-  --selfplay-gdrive-id <DRIVE_FILE_ID> --selfplay-format zst
+# v3 2048 Phase 1 (50% DFRC / 20% T80 / 20% wrongIsRight / 10% BT6)
+python scripts/local_train.py --gpu T4-hm --net-id nekochess_v3_2048_p1 --hl-size 2048 --data-mix v3_phase1 \
+  --start-sb 1 --end-sb 120 --final-sb 640 \
+  --init-lr 0.001 --final-lr 0.0001 \
+  --wdl-start 0.25 --wdl-end 0.2969
 ```
 
 ### Performance Optimizations
