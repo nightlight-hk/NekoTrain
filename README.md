@@ -12,13 +12,13 @@ Open-source (MIT) NNUE training pipeline, [`jw1912/bullet`](https://github.com/j
 
 | Property | Value |
 | :--- | :--- |
-| Topology | `(768 x 10 -> 1024) x 2 -> 1 x 8` |
+| Topology | `(768 x 10 -> 2048) x 2 -> 1 x 8` (current `v3`; legacy `1024` also supported via `HL_SIZE` / `--hidden-size`) |
 | Input buckets | 10 horizontally mirrored king buckets (factorized L0 training, folded on export) |
 | Output buckets | 8 material buckets: `clamp((piece_count - 2) / 4, 0, 7)` |
 | Activation | `SCReLU` (`clamp(x, 0, 1)^2`) |
 | Quantization | `QA = 255` (L0 `i16`), `QB = 64` (L1 `i16`, clamped to `\|w\| <= 128` for overflow-safe `vpmaddwd`) |
 | Eval scale | `EVAL_SCALE = 400` cp |
-| Export format | `NEKO` v1 (`15,763,512` bytes = 40-byte header + raw `i16` weights) |
+| Export format | `NEKO` v1 — **`31,526,968` bytes** (`2048`) / `15,763,512` bytes (legacy `1024`) = 40-byte header + raw `i16` weights |
 
 See [docs/METHODOLOGY.md](docs/METHODOLOGY.md) for the complete training methodology and empirical lessons learned, and [docs/NEKO_FORMAT.md](docs/NEKO_FORMAT.md) for the exact binary specification.
 
@@ -31,13 +31,15 @@ NekoTrain/
 ├── docs/
 │   ├── METHODOLOGY.md          # Data hygiene, schedules, empirical results & lessons learned
 │   └── NEKO_FORMAT.md          # Byte-level NEKO v1 format & SCReLU inference spec
+├── notebooks/
+│   └── nekochess_colab_train.ipynb # Colab Web UI notebook for A100 / L4 with Drive sync & auto-unassign
 ├── trainer/
 │   ├── train_neko.rs           # Bullet CUDA trainer with MixedDataLoader (.binpack + .data)
 │   └── Cargo.toml.template     # Cargo manifest template for building against jw1912/bullet
 ├── scripts/
-│   ├── export_neko.py          # Converts bullet quantised.bin -> versioned NEKO v1 (.neko)
+│   ├── export_neko.py          # Converts bullet quantised.bin -> versioned NEKO v1 (.neko, --hidden-size 2048|1024)
 │   ├── local_train.py          # Local runner for Google Colab CLI with auto-sync & resume
-│   ├── colab_train.py          # Remote Colab training script (NVMe staging, exports, logs)
+│   ├── colab_train.py          # Remote Colab training script (NVMe staging, .binpack.zst auto-decompress, exports, logs)
 │   ├── phase0_download.py      # Downloads official Stockfish .binpack files to Google Drive
 │   └── smoke_test.py           # End-to-end Bullet <-> C++ SIMD eval equivalence smoke test
 ├── tests/
@@ -65,9 +67,10 @@ Run mixed training directly on official Stockfish `.binpack` files and/or [`Neko
 
 ```bash
 DATA_SPECS="/data/dfrc_n5000.binpack:0.75,/data/test80.binpack:0.25" \
-NET_ID="nekochess_phase1" \
+HL_SIZE=2048 \
+NET_ID="nekochess_v3_2048_p1" \
 OUT_DIR="checkpoints" \
-START_SB=1 END_SB=480 FINAL_SB=640 \
+START_SB=1 END_SB=640 FINAL_SB=640 \
 INIT_LR=0.001 FINAL_LR=0.0001 \
 WDL_START=0.25 WDL_END=0.50 \
 THREADS=8 BUF_MB=1024 \
@@ -89,12 +92,12 @@ WDL_START=0.35 WDL_END=0.35 \
 Export the checkpoint to `.neko`:
 
 ```bash
-python3 scripts/export_neko.py checkpoints/nekochess_phase1-480/quantised.bin nekochess.neko
+python3 scripts/export_neko.py --hidden-size 2048 checkpoints/nekochess_v3_2048_p2_xl-640/quantised.bin nekochess.neko
 ```
 
 ### 2. Run on Google Colab (Web UI — Recommended for A100 / L4)
 
-Open [`notebooks/nekochess_colab_train.ipynb`](https://colab.research.google.com/github/nightlight-hk/NekoTrain/blob/main/notebooks/nekochess_colab_train.ipynb) in Google Colab, select **A100** or **L4**, and click **Runtime → Run all**. Checkpoints sync automatically to Google Drive every `SAVE_RATE` superbatches and the runtime auto-unassigns on exit. (This avoids the `google-colab-cli` `/tun/m/assign` HTTP 503 bug affecting L4/A100 CLI provisioning.)
+Open [`notebooks/nekochess_colab_train.ipynb`](https://colab.research.google.com/github/nightlight-hk/NekoTrain/blob/main/notebooks/nekochess_colab_train.ipynb) in Google Colab, select **A100** or **L4**, choose a data mix (`v3_phase1`, `phase2`, or `v3_phase2_xl` — `133.8 GB` ODbL with automatic `.binpack.zst` decompression), and click **Runtime → Run all**. Checkpoints sync automatically to Google Drive every `SAVE_RATE` superbatches and the runtime auto-unassigns on exit. (This avoids the `google-colab-cli` `/tun/m/assign` HTTP 503 bug affecting L4/A100 CLI provisioning.)
 
 ### 3. Run on Google Colab (via `colab` CLI — Default `T4-hm`)
 
@@ -121,9 +124,11 @@ python scripts/local_train.py --gpu T4-hm --net-id nekochess_v3_2048_p1 --hl-siz
 
 ### Performance Optimizations
 - **4 MiB `BufReader` + zero-copy `.data` reads** (65,536-record chunks read straight into `Vec<ChessBoard>`)
+- **4,096-entry O(1) `SourcePicker` LUT** for fast multi-source weighted sampling
 - **Binpack-dedicated thread budgeting** (`.data` readers use 1 thread so `.binpack` decoders keep the CPU budget)
-- **Parallel L3-friendly bucket shuffle + buffer recycling** (`BUF_MB=256`, `BATCH_QUEUE_SIZE=128`, eliminates repeated 512 MB page-fault storms)
-- **Native release builds on Colab** (`RUSTFLAGS="-C target-cpu=native"`, `lto = "thin"`, `codegen-units = 1`), multi-threaded `zstd -d -T0`, and background `gzip -1` checkpoint archiving
+- **Zero-concat parallel L3-friendly bucket shuffle + buffer recycling** (`BUF_MB=256`, `BATCH_QUEUE_SIZE=128`, eliminates repeated 512 MB page-fault storms)
+- **Native release builds & `.binpack.zst` auto-decompression on Colab** (`RUSTFLAGS="-C target-cpu=native"`, `lto = "thin"`, `codegen-units = 1`, multi-threaded `zstd -d -T0`, and background `gzip -1` checkpoint archiving)
+- **Measured A100 throughput (`HL_SIZE=2048`):** `~4.2–4.4M pos/sec` (`~22.5–24s` per 100M-position superbatch)
 
 `local_train.py` keeps the Colab WebSocket alive, downloads checkpoints periodically, recovers via HTTP polling after transient disconnects, validates `RESUME_PATH` SHA-256 on upload, and always stops the VM on exit (`Ctrl+C`, error, or completion).
 
@@ -133,11 +138,16 @@ python scripts/local_train.py --gpu T4-hm --net-id nekochess_v3_2048_p1 --hl-siz
 
 | Phase | Data Mix | Schedule | Observed Result |
 | :--- | :--- | :--- | :--- |
-| **Phase 1 (DFRC-first)** | `75%` `dfrc_n5000` + `25%` `test80` | `bs=16384`, `6104` batches/SB, `sb 1..480/640`, Cosine `1e-3 -> 1e-4`, WDL `0.25 -> 0.50` | `sb480` beat `sb640` by **`+40.72 ± 58.52 Elo`** (60g, 1T) |
-| **Phase 2 (Clean Specialization)** | `80%` `test80` + `20%` `dfrc_n5000` | Resumed from `sb480`, `120` SB, Cosine `2e-4 -> 5e-6`, WDL `0.30 -> 0.35` | **`+23.20 ± 64.70 Elo`** vs `sb480` (~**3,117 Elo** 1T vs Stockfish 3100) |
+| **`v2.3 (1024)` Phase 1 (DFRC-first)** | `75%` `dfrc_n5000` + `25%` `test80` | `bs=16384`, `6104` batches/SB, `sb 1..480/640`, Cosine `1e-3 -> 1e-4`, WDL `0.25 -> 0.50` | `sb480` beat `sb640` by **`+40.72 ± 58.52 Elo`** (60g, 1T) |
+| **`v2.3 (1024)` Phase 2 (Clean Specialization)** | `80%` `test80` + `20%` `dfrc_n5000` | Resumed from `sb480`, `120` SB, Cosine `2e-4 -> 5e-6`, WDL `0.30 -> 0.35` | **`+23.20 ± 64.70 Elo`** vs `sb480` (~**3,517 Elo** 1T blitz `10+0.1` vs `Phase2_Clean` anchor suite) |
+| **`v3 (2048)` Phase 1 (`v3_phase1`)** | `50%` `dfrc_n5000` + `20%` `test80` + `20%` `wrongIsRight` + `10%` `bt6_2024_01` | `HL=2048`, `sb 1..640`, Cosine `1e-3 -> 1e-4`, WDL `0.25 -> 0.50` | A100 `~4.4M pos/s` (`4h 02m`); DFRC/tactical base |
+| **`v3 (2048)` Phase 2 (`phase2`)** | `80%` `test80` + `20%` `dfrc_n5000` | Resumed from `p1-640`, `120` SB, Cosine `2e-4 -> 5e-6`, WDL `0.30 -> 0.35` | **`+107.5 ± 58.1 Elo`** over `p1` (`50k` nodes); matched `1024` `Phase2_Clean` (`+5.8 Elo` equal nodes) |
+| **`v3 (2048)` Phase 2 XL (`v3_phase2_xl`, `133.8 GB` ODbL)** | `65%` `test80-2024` (`03`..`06`, `.binpack.zst`) + `15%` `nodes5000pv2_UHO` + `10%` `test80-2022-08` + `10%` `dfrc_n5000` (`~30.8B` quiet pos) | Resumed from `p2-120`, `640` SB (`1,400` total), Cosine `3e-4 -> 2e-6`, WDL `0.35 -> 0.40` | **`+101.2 ± 45.4 Elo`** (`LOS 100%`) vs `1024` `Phase2_Clean` at `50k` nodes; **`~3,585 ± 76 Elo`** pooled (`10+0.1` + `60+0.6` vs `Patricia + Reckless`, `90g`) |
 | **Phase 3 (Self-Play Alignment)** | `70%` Phase 2 mix + `30%` `Nekogen` `.data` | Resume from Phase 2, `120` SB, Cosine `1e-4 -> 1e-6`, WDL `0.35 -> 0.35` | In data collection via `Nekogen` |
 
-> **Critical Data Lesson:** Mixing **raw, unfiltered LCZero `test90`** self-play (`45%` at `WDL=0.50`) caused a **`-107.54 Elo`** regression vs `sb640` (`~-147 Elo` vs `sb480`) and collapsed endgame output bucket bias (`l1b[1]: 1291 -> 75`). Always stick to clean Stockfish-rescored `.binpack` data and verified self-play shards.
+> **Critical Data Lessons:**
+> - **Raw LCZero `test90`:** Mixing raw, unfiltered LCZero `test90` self-play (`45%` at `WDL=0.50`) caused a **`-107.54 Elo`** regression vs `sb640` (`~-147 Elo` vs `sb480`) and collapsed endgame output bucket bias (`l1b[1]: 1291 -> 75`). Always stick to clean Stockfish-rescored `.binpack` data and verified self-play shards.
+> - **Lc0 BT6 1-node `QToCentipawns` relabels:** Weighting BT6 at `60%` compressed the eval scale (`~0.88x` softer than Stockfish search scores) and regressed **`-76.5 Elo`** (`phase3_bt6_sb20`). Cap BT6 at `<=10%` or use pure Stockfish search data as in `v3_phase2_xl`.
 
 ---
 

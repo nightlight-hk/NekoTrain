@@ -1,8 +1,10 @@
 # `NEKO` v1 Binary Format Specification
 
-The `NEKO` v1 `.neko` file stores a quantised `(768 × 10 → 1024) × 2 → 1 × 8` SCReLU NNUE network in **little-endian** byte order.
+The `NEKO` v1 `.neko` file stores a quantised `(768 × 10 → HIDDEN_SIZE) × 2 → 1 × 8` SCReLU NNUE network in **little-endian** byte order.
 
-**Total exact file size:** **`15,763,512` bytes** (`40` byte header + `15,763,472` byte payload).
+**Total exact file sizes (`40`-byte header + raw `int16_t` payload):**
+- **`HIDDEN_SIZE = 2048` (current `v3`):** **`31,526,968` bytes** (`40` + `31,526,928`)
+- **`HIDDEN_SIZE = 1024` (legacy `v2.3`):** **`15,763,512` bytes** (`40` + `15,763,472`)
 
 ---
 
@@ -14,7 +16,7 @@ The `NEKO` v1 `.neko` file stores a quantised `(768 × 10 → 1024) × 2 → 1 �
 | `4` | `uint32` | `version` | `1` |
 | `8` | `uint32` | `input_size` | `768` (`12` piece types × `64` squares) |
 | `12` | `uint32` | `king_buckets` | `10` |
-| `16` | `uint32` | `hidden_size` | `1024` |
+| `16` | `uint32` | `hidden_size` | `2048` (current `v3`) or `1024` (legacy `v2.3`) |
 | `20` | `uint32` | `output_buckets` | `8` |
 | `24` | `int32` | `qa` | `255` |
 | `28` | `int32` | `qb` | `64` |
@@ -23,16 +25,16 @@ The `NEKO` v1 `.neko` file stores a quantised `(768 × 10 → 1024) × 2 → 1 �
 
 ---
 
-## 2. Weight Payload Layout (`15,763,472` bytes, all `int16_t`)
+## 2. Weight Payload Layout (all `int16_t`)
 
-| Section | Shape | Element Count | Bytes | Notes |
+| Section | Shape | Elements (`2048` / `1024`) | Bytes (`2048` / `1024`) | Notes |
 | :--- | :--- | ---: | ---: | :--- |
-| `l0w` | `[10][768][1024]` | 7,864,320 | 15,728,640 | Folded `l0w + repeat(l0f, 10)`, quantised by `QA = 255` |
-| `l0b` | `[1024]` | 1,024 | 2,048 | Quantised by `QA = 255` |
-| `l1w` | `[8][2048]` | 16,384 | 32,768 | Transposed from Bullet; STM `[0..1024]`, NTM `[1024..2048]`; quantised by `QB = 64`; **strictly `[-128, 128]`** |
-| `l1b` | `[8]` | 8 | 16 | Quantised by `QA * QB = 16320` |
+| `l0w` | `[10][768][H]` | 15,728,640 / 7,864,320 | 31,457,280 / 15,728,640 | Folded `l0w + repeat(l0f, 10)`, quantised by `QA = 255` |
+| `l0b` | `[H]` | 2,048 / 1,024 | 4,096 / 2,048 | Quantised by `QA = 255` |
+| `l1w` | `[8][2H]` | 32,768 / 16,384 | 65,536 / 32,768 | Transposed from Bullet; STM `[0..H]`, NTM `[H..2H]`; quantised by `QB = 64`; **strictly `[-128, 128]`** |
+| `l1b` | `[8]` | 8 / 8 | 16 / 16 | Quantised by `QA * QB = 16320` |
 
-> **Note on Bullet 64-byte padding:** `jw1912/bullet` pads `quantised.bin` to a 64-byte boundary using repeating ASCII bytes `b"bullet"` (here `15,763,472 → 15,763,520`, 48-byte trailer). `scripts/export_neko.py` verifies and strips that exact trailer automatically.
+> **Note on Bullet 64-byte padding:** `jw1912/bullet` pads `quantised.bin` to a 64-byte boundary using repeating ASCII bytes `b"bullet"` (48-byte trailer: `31,526,928 → 31,526,976` for `2048`, `15,763,472 → 15,763,520` for `1024`). `scripts/export_neko.py` verifies and strips that exact trailer automatically.
 
 ---
 
@@ -65,20 +67,21 @@ KING_BUCKET[64] (rank 1 -> rank 8):
 ## 4. Output Bucket & Overflow-Safe `SCReLU` Forward Pass
 
 ```cpp
+// HIDDEN_SIZE = 2048 (current v3) or 1024 (legacy v2.3)
 int bucket = std::clamp((piece_count - 2) / 4, 0, 7);
 
 int64_t sum = 0;
-for (int i = 0; i < 1024; ++i) {
+for (int i = 0; i < HIDDEN_SIZE; ++i) {
     int64_t a = std::clamp<int64_t>(stm_acc[i], 0, QA);
     sum += (a * l1w[bucket][i]) * a;
 }
-for (int i = 0; i < 1024; ++i) {
+for (int i = 0; i < HIDDEN_SIZE; ++i) {
     int64_t a = std::clamp<int64_t>(ntm_acc[i], 0, QA);
-    sum += (a * l1w[bucket][1024 + i]) * a;
+    sum += (a * l1w[bucket][HIDDEN_SIZE + i]) * a;
 }
 
 // Equivalent to (((sum / QA) + l1b[bucket]) * EVAL_SCALE) / (QA * QB)
 int eval_cp = static_cast<int>(((sum / QA) + l1b[bucket]) * EVAL_SCALE / (QA * QB));
 ```
 
-In x86-64 AVX2/SSE2 SIMD, compute `prod = _mm256_mullo_epi16(clamped, weight)` (safe because `0 <= clamped <= 255` and `|weight| <= 128`, so `|prod| <= 32,640 < 32,767`), then accumulate `_mm256_madd_epi16(prod, clamped)` into `int32`.
+In x86-64 AVX2/SSE2 SIMD, compute `prod = _mm256_mullo_epi16(clamped, weight)` (safe because `0 <= clamped <= 255` and `|weight| <= 128`, so `|prod| <= 32,640 < 32,767`), then accumulate `_mm256_madd_epi16(prod, clamped)` into `int32`. At `HIDDEN_SIZE = 2048`, SIMD implementations must widen `int32` accumulator lanes to `int64` before the final horizontal reduction to prevent lane overflow.
