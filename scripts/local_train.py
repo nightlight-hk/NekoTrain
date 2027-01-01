@@ -665,7 +665,7 @@ def parse_args():
     ap.add_argument("--net-id", default="nekochess_phase1")
     ap.add_argument("--hl-size", type=int, default=1024, help="NNUE hidden layer size per perspective (1024 or 2048)")
     ap.add_argument("--data-mix", default="phase1",
-                    help="v3_phase1 (50 DFRC/20 T80/20 wrongIsRight/10 BT6), v3_phase2 (45 T80/25 wrongIsRight/15 DFRC/10 BT6/5 selfplay), phase1 (75 DFRC/25 T80), phase2 (20 DFRC/80 T80), phase3_bt6, phase3, phase3_selfplay_only, experimental phase1_diverse/phase2_diverse, or custom DATA_SPECS")
+                    help="v3_phase1 (50 DFRC/20 T80/20 wrongIsRight/10 BT6), v3_phase2 (45 T80/25 wrongIsRight/15 DFRC/10 BT6/5 selfplay), v3_phase2_xl, v3_phase2_xl_b (153GB Tier-S ODbL), phase1 (75 DFRC/25 T80), phase2 (20 DFRC/80 T80), phase3_bt6, phase3, phase3_selfplay_only, experimental phase1_diverse/phase2_diverse, or custom DATA_SPECS")
     ap.add_argument("--selfplay-gdrive-id", default=None, help="Google Drive file ID for self-play .data/.zst/.gz")
     ap.add_argument("--selfplay-url", default=None, help="Direct HTTP(S) URL for self-play .data/.zst/.gz")
     ap.add_argument("--selfplay-format", default=None, choices=["zst", "gz", "raw"], help="Override self-play archive format")

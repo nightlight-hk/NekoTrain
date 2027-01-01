@@ -118,6 +118,50 @@ V3_PHASE2_XL_DATASETS = [
     ),
     CORE_DATASETS[0],   # dfrc_n5000.binpack (~37.5 GB, ODbL)
 ]
+V3_PHASE2_XL_B_DATASETS = [
+    (
+        "test80_2024_01.binpack",
+        "https://huggingface.co/datasets/linrock/test80-2024/resolve/main/test80-2024-01-jan-2tb7p.min-v2.v6.binpack.zst",
+        7_500_000_000,
+    ),
+    (
+        "test80_2024_02.binpack",
+        "https://huggingface.co/datasets/linrock/test80-2024/resolve/main/test80-2024-02-feb-2tb7p.min-v2.v6.binpack.zst",
+        6_800_000_000,
+    ),
+    (
+        "test80_2023_12.binpack",
+        "https://huggingface.co/datasets/linrock/test80-2023/resolve/main/test80-2023-12-dec-2tb7p.min-v2.v6.binpack.zst",
+        6_500_000_000,
+    ),
+    (
+        "test80_2023_11.binpack",
+        "https://huggingface.co/datasets/linrock/test80-2023/resolve/main/test80-2023-11-nov-2tb7p.min-v2.v6.binpack.zst",
+        5_800_000_000,
+    ),
+    (
+        "test80_2023_10.binpack",
+        "https://huggingface.co/datasets/linrock/test80-2023/resolve/main/test80-2023-10-oct-2tb7p.min-v2.v6.binpack.zst",
+        6_500_000_000,
+    ),
+    (
+        "test80_2023_09.binpack",
+        "https://huggingface.co/datasets/linrock/test80-2023/resolve/main/test80-2023-09-sep-2tb7p.min-v2.v6.binpack.zst",
+        7_000_000_000,
+    ),
+    BT6_DATASETS[3],    # wrongIsRight.binpack (~7.32 GB, ODbL)
+    (
+        "multinet_pv2_diff100_n5000.binpack",
+        "https://huggingface.co/datasets/official-stockfish/master-binpacks/resolve/main/multinet_pv-2_diff-100_nodes-5000.binpack",
+        26_000_000_000,
+    ),
+    (
+        "data_pv2_diff100_n5000.binpack",
+        "https://huggingface.co/datasets/official-stockfish/master-binpacks/resolve/main/data_pv-2_diff-100_nodes-5000.binpack",
+        30_000_000_000,
+    ),
+    CORE_DATASETS[0],   # dfrc_n5000.binpack (~37.48 GB, ODbL)
+]
 
 
 def get_mix_config(data_mix: str):
@@ -154,6 +198,20 @@ def get_mix_config(data_mix: str):
             f"{DATA_DIR / 'dfrc_n5000.binpack'}:0.10"
         )
         return V3_PHASE2_XL_DATASETS, specs, False, 155.0
+    if mix == "v3_phase2_xl_b":
+        specs = (
+            f"{DATA_DIR / 'data_pv2_diff100_n5000.binpack'}:0.22,"
+            f"{DATA_DIR / 'multinet_pv2_diff100_n5000.binpack'}:0.18,"
+            f"{DATA_DIR / 'test80_2024_01.binpack'}:0.08,"
+            f"{DATA_DIR / 'test80_2024_02.binpack'}:0.08,"
+            f"{DATA_DIR / 'test80_2023_12.binpack'}:0.08,"
+            f"{DATA_DIR / 'test80_2023_11.binpack'}:0.07,"
+            f"{DATA_DIR / 'test80_2023_10.binpack'}:0.07,"
+            f"{DATA_DIR / 'test80_2023_09.binpack'}:0.07,"
+            f"{DATA_DIR / 'wrongIsRight.binpack'}:0.05,"
+            f"{DATA_DIR / 'dfrc_n5000.binpack'}:0.10"
+        )
+        return V3_PHASE2_XL_B_DATASETS, specs, False, 170.0
 
     if mix == "phase3_bt6":
         datasets = BT6_DATASETS

@@ -406,6 +406,46 @@ class TestPhase3Scripts(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "bad magic"):
                         colab_train.download_one(item)
 
+    def test_v3_phase2_xl_b_mix_and_notebook(self):
+        self.assertEqual(len(colab_train.V3_PHASE2_XL_B_DATASETS), 10)
+        for idx, (name, url, min_bytes) in enumerate(colab_train.V3_PHASE2_XL_B_DATASETS):
+            self.assertTrue(name.endswith(".binpack"))
+            self.assertTrue(url.startswith("https://huggingface.co/datasets/"))
+            self.assertGreater(min_bytes, 5_000_000_000)
+            if idx < 6:
+                self.assertTrue(url.endswith(".binpack.zst"), f"Expected early .zst at idx={idx}: {url}")
+            else:
+                self.assertTrue(url.endswith(".binpack"), f"Expected raw .binpack at idx={idx}: {url}")
+
+        datasets, specs, is_p3, min_disk = colab_train.get_mix_config("v3_phase2_xl_b")
+        self.assertEqual(len(datasets), 10)
+        self.assertFalse(is_p3)
+        self.assertGreaterEqual(min_disk, 170.0)
+        parsed = {}
+        for item in specs.split(","):
+            p, w = item.rsplit(":", 1)
+            parsed[Path(p).name] = float(w)
+        self.assertEqual(set(parsed.keys()), {name for name, _, _ in datasets})
+        self.assertAlmostEqual(sum(parsed.values()), 1.0, places=6)
+        self.assertAlmostEqual(parsed["data_pv2_diff100_n5000.binpack"], 0.22, places=6)
+        self.assertAlmostEqual(parsed["multinet_pv2_diff100_n5000.binpack"], 0.18, places=6)
+        self.assertAlmostEqual(
+            parsed["test80_2024_01.binpack"]
+            + parsed["test80_2024_02.binpack"]
+            + parsed["test80_2023_12.binpack"]
+            + parsed["test80_2023_11.binpack"]
+            + parsed["test80_2023_10.binpack"]
+            + parsed["test80_2023_09.binpack"],
+            0.45,
+            places=6,
+        )
+        self.assertAlmostEqual(parsed["wrongIsRight.binpack"], 0.05, places=6)
+        self.assertAlmostEqual(parsed["dfrc_n5000.binpack"], 0.10, places=6)
+
+        nb = json.loads((ROOT / "notebooks" / "nekochess_colab_train.ipynb").read_text(encoding="utf-8"))
+        cell1_src = "".join(nb["cells"][1]["source"])
+        self.assertIn('"v3_phase2_xl_b"', cell1_src)
+
 
 if __name__ == "__main__":
     unittest.main()

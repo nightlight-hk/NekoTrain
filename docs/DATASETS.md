@@ -97,8 +97,9 @@ Recorded for completeness — **no forensic numbers claimed until sliced and aud
 
 - **Already Trained — `v3_phase2_xl` (`~133.8 GB` raw, `~30.8B` quiet pos):**
   - `65%` `test80_2024_{03,04,05,06}` + `15%` `nodes5000pv2_UHO` + `10%` `test80_2022_08` + `10%` `dfrc_n5000`
-- **Ready Next Rotation — `v3_phase2_xl_b` (`~148 GB` raw, 100% untouched Tier-S ODbL!):**
-  - `25%` `data_pv2_diff100_n5000` (`31.58 GB` — cleanest new pack, `MSE 0.03307`)
-  - `20%` `multinet_pv2_diff100_n5000` (`27.64 GB` — `98.2%` sign agreement)
-  - `45%` `test80_2024_{01,02}` + `test80_2023_{06,07,09,10,11,12}` (`~80 GB` decompressed)
+- **Implemented Next Rotation — `v3_phase2_xl_b` (`~153 GB` raw, 10 Tier-S ODbL files):**
+  - `22%` `data_pv2_diff100_n5000` (`31.58 GB` — cleanest new pack, `MSE 0.03307`)
+  - `18%` `multinet_pv2_diff100_n5000` (`27.64 GB` — `98.2%` sign agreement)
+  - `45%` `test80_2024_{01,02}` + `test80_2023_{09,10,11,12}` (`8%` each for `2024_01`, `2024_02`, `2023_12`; `7%` each for `2023_09..11`)
+  - `5%` `wrongIsRight_nodes5000pv2` (`7.32 GB` — endgame specialist, `MSE 0.02619`)
   - `10%` `dfrc_n5000` (`37.48 GB` — retains Chess960/DFRC positional regularization)
