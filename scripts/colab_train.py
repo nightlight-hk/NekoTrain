@@ -89,6 +89,35 @@ V3_DATASETS = [
     BT6_DATASETS[3],    # wrongIsRight.binpack (~7.3 GB, ODbL)
     BT6_DATASETS[0],    # bt6_2024_01.binpack (~8.9 GB, ODbL)
 ]
+V3_PHASE2_XL_DATASETS = [
+    (
+        "test80_2024_03.binpack",
+        "https://huggingface.co/datasets/linrock/test80-2024/resolve/main/test80-2024-03-mar-2tb7p.min-v2.v6.binpack.zst",
+        8_700_000_000,
+    ),
+    (
+        "test80_2024_04.binpack",
+        "https://huggingface.co/datasets/linrock/test80-2024/resolve/main/test80-2024-04-apr-2tb7p.min-v2.v6.binpack.zst",
+        12_300_000_000,
+    ),
+    (
+        "test80_2024_05.binpack",
+        "https://huggingface.co/datasets/linrock/test80-2024/resolve/main/test80-2024-05-may-2tb7p.min-v2.v6.binpack.zst",
+        8_800_000_000,
+    ),
+    (
+        "test80_2024_06.binpack",
+        "https://huggingface.co/datasets/linrock/test80-2024/resolve/main/test80-2024-06-jun-2tb7p.min-v2.v6.binpack.zst",
+        7_900_000_000,
+    ),
+    BT6_DATASETS[4],    # test80.binpack (2022-08-aug, ~10.8 GB, ODbL)
+    (
+        "nodes5000pv2_UHO.binpack",
+        "https://huggingface.co/datasets/official-stockfish/master-binpacks/resolve/main/nodes5000pv2_UHO.binpack",
+        40_000_000_000,
+    ),
+    CORE_DATASETS[0],   # dfrc_n5000.binpack (~37.5 GB, ODbL)
+]
 
 
 def get_mix_config(data_mix: str):
@@ -114,6 +143,17 @@ def get_mix_config(data_mix: str):
             f"{DATA_DIR / 'selfplay.data'}:0.05"
         )
         return V3_DATASETS, specs, True, 72.0
+    if mix == "v3_phase2_xl":
+        specs = (
+            f"{DATA_DIR / 'test80_2024_03.binpack'}:0.15,"
+            f"{DATA_DIR / 'test80_2024_04.binpack'}:0.20,"
+            f"{DATA_DIR / 'test80_2024_05.binpack'}:0.15,"
+            f"{DATA_DIR / 'test80_2024_06.binpack'}:0.15,"
+            f"{DATA_DIR / 'test80.binpack'}:0.10,"
+            f"{DATA_DIR / 'nodes5000pv2_UHO.binpack'}:0.15,"
+            f"{DATA_DIR / 'dfrc_n5000.binpack'}:0.10"
+        )
+        return V3_PHASE2_XL_DATASETS, specs, False, 155.0
 
     if mix == "phase3_bt6":
         datasets = BT6_DATASETS
@@ -351,23 +391,43 @@ def download_one(item):
         with dst.open("rb") as f:
             if f.read(4) == b"BINP":
                 return fname, dst.stat().st_size, "SKIP"
-    cmd = f"curl -sSL --fail --retry 5 --retry-delay 5 -C - -o '{tmp}' '{url}'"
-    r = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-    if r.returncode != 0:
-        raise RuntimeError(f"Download failed for {fname} (rc={r.returncode}): {r.stderr[-500:]}")
-    tmp.rename(dst)
-    sz = dst.stat().st_size
+    if url.lower().endswith(".zst") and fname.endswith(".binpack"):
+        zst_part = DATA_DIR / f"{fname}.zst.part"
+        zst_dst = DATA_DIR / f"{fname}.zst"
+        cmd = f"curl -sSL --fail --retry 5 --retry-delay 5 -C - -o '{zst_part}' '{url}'"
+        r = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"Download failed for {fname} (rc={r.returncode}): {r.stderr[-500:]}")
+        with zst_part.open("rb") as f:
+            zmagic = f.read(4)
+        if zmagic != b"\x28\xb5\x2f\xfd":
+            raise RuntimeError(f"{fname} bad zstd magic: {zmagic!r}")
+        os.replace(zst_part, zst_dst)
+        tmp.unlink(missing_ok=True)
+        subprocess.run(
+            ["zstd", "-d", "-T4", "-f", "--rm", str(zst_dst), "-o", str(tmp)],
+            check=True,
+        )
+    else:
+        cmd = f"curl -sSL --fail --retry 5 --retry-delay 5 -C - -o '{tmp}' '{url}'"
+        r = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"Download failed for {fname} (rc={r.returncode}): {r.stderr[-500:]}")
+    sz = tmp.stat().st_size
     if sz < min_bytes:
         raise RuntimeError(f"{fname} too small: {sz:,} bytes < {min_bytes:,}")
-    with dst.open("rb") as f:
+    with tmp.open("rb") as f:
         magic = f.read(4)
     if magic != b"BINP":
         raise RuntimeError(f"{fname} bad magic: {magic!r}")
+    os.replace(tmp, dst)
     return fname, sz, "OK"
 
 
 def download_datasets(datasets):
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    if any(url.lower().endswith(".zst") for _, url, _ in datasets) and shutil.which("zstd") is None:
+        run_step("apt-get update -qq && apt-get install -y -qq zstd", "zstd_install", interval=5.0)
     t0 = time.time()
     with ThreadPoolExecutor(max_workers=min(4, len(datasets))) as ex:
         futs = [ex.submit(download_one, item) for item in datasets]
@@ -377,8 +437,18 @@ def download_datasets(datasets):
             for fname, _, _ in datasets:
                 pf = DATA_DIR / fname
                 pp = DATA_DIR / f"{fname}.part"
-                sz = pf.stat().st_size if pf.exists() else (pp.stat().st_size if pp.exists() else 0)
-                parts.append(f"{fname}={sz / 1e9:.2f}GB")
+                zp = DATA_DIR / f"{fname}.zst"
+                zpp = DATA_DIR / f"{fname}.zst.part"
+                if pf.exists():
+                    parts.append(f"{fname}={pf.stat().st_size / 1e9:.2f}GB")
+                elif pp.exists():
+                    parts.append(f"{fname}={pp.stat().st_size / 1e9:.2f}GB(dec)")
+                elif zp.exists():
+                    parts.append(f"{fname}={zp.stat().st_size / 1e9:.2f}GB(zst)")
+                elif zpp.exists():
+                    parts.append(f"{fname}={zpp.stat().st_size / 1e9:.2f}GB(zst)")
+                else:
+                    parts.append(f"{fname}=0.00GB")
             print(f"[DL] {time.time() - t0:.0f}s " + " ".join(parts), flush=True)
         results = [f.result() for f in futs]
     print(f"[DL DONE] {time.time() - t0:.1f}s -> {results}", flush=True)

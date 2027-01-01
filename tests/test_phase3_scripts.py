@@ -313,6 +313,99 @@ class TestPhase3Scripts(unittest.TestCase):
             cmd, _ = local_train.colab_cmd(["sessions"])
             self.assertEqual(cmd, ["colab", "--public-api", "sessions"])
 
+    def test_v3_phase2_xl_mix_and_zst_download(self):
+        self.assertEqual(len(colab_train.V3_PHASE2_XL_DATASETS), 7)
+        for name, url, min_bytes in colab_train.V3_PHASE2_XL_DATASETS:
+            self.assertTrue(name.endswith(".binpack"))
+            self.assertTrue(url.startswith("https://huggingface.co/datasets/"))
+            self.assertGreater(min_bytes, 7_000_000_000)
+
+        datasets, specs, is_p3, min_disk = colab_train.get_mix_config("v3_phase2_xl")
+        self.assertEqual(len(datasets), 7)
+        self.assertFalse(is_p3)
+        self.assertGreaterEqual(min_disk, 155.0)
+        parsed = {}
+        for item in specs.split(","):
+            p, w = item.rsplit(":", 1)
+            parsed[Path(p).name] = float(w)
+        self.assertAlmostEqual(sum(parsed.values()), 1.0, places=6)
+        self.assertAlmostEqual(
+            parsed["test80_2024_03.binpack"]
+            + parsed["test80_2024_04.binpack"]
+            + parsed["test80_2024_05.binpack"]
+            + parsed["test80_2024_06.binpack"],
+            0.65,
+            places=6,
+        )
+        self.assertAlmostEqual(parsed["test80.binpack"], 0.10, places=6)
+        self.assertAlmostEqual(parsed["nodes5000pv2_UHO.binpack"], 0.15, places=6)
+        self.assertAlmostEqual(parsed["dfrc_n5000.binpack"], 0.10, places=6)
+
+        nb = json.loads((ROOT / "notebooks" / "nekochess_colab_train.ipynb").read_text(encoding="utf-8"))
+        cell1_src = "".join(nb["cells"][1]["source"])
+        self.assertIn('"v3_phase2_xl"', cell1_src)
+
+        with tempfile.TemporaryDirectory() as td:
+            data_dir = Path(td)
+            item = (
+                "sample.binpack",
+                "https://huggingface.co/datasets/linrock/test80-2024/resolve/main/sample.binpack.zst",
+                16,
+            )
+            with mock.patch.object(colab_train, "DATA_DIR", data_dir):
+                zstd_calls = []
+
+                def fake_run_ok(cmd, shell=False, capture_output=False, text=False, check=False):
+                    if shell:
+                        (data_dir / "sample.binpack.zst.part").write_bytes(b"\x28\xb5\x2f\xfd" + b"\x00" * 16)
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    zstd_calls.append(cmd)
+                    self.assertEqual(cmd[:5], ["zstd", "-d", "-T4", "-f", "--rm"])
+                    src_p = Path(cmd[5])
+                    dst_p = Path(cmd[7])
+                    self.assertTrue(src_p.exists())
+                    src_p.unlink()
+                    dst_p.write_bytes(b"BINP" + b"\x00" * 20)
+                    return subprocess.CompletedProcess(cmd, 0)
+
+                with mock.patch.object(colab_train.subprocess, "run", side_effect=fake_run_ok):
+                    fname, sz, status = colab_train.download_one(item)
+                self.assertEqual((fname, sz, status), ("sample.binpack", 24, "OK"))
+                self.assertEqual(len(zstd_calls), 1)
+                self.assertTrue((data_dir / "sample.binpack").exists())
+                self.assertFalse((data_dir / "sample.binpack.zst").exists())
+                self.assertFalse((data_dir / "sample.binpack.part").exists())
+
+                # Re-run skips cleanly
+                with mock.patch.object(colab_train.subprocess, "run", side_effect=AssertionError("should skip")):
+                    self.assertEqual(colab_train.download_one(item), ("sample.binpack", 24, "SKIP"))
+
+                # Bad zstd magic raises RuntimeError
+                (data_dir / "sample.binpack").unlink()
+
+                def fake_bad_zst(cmd, shell=False, capture_output=False, text=False, check=False):
+                    (data_dir / "sample.binpack.zst.part").write_bytes(b"BAD!" + b"\x00" * 16)
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+
+                with mock.patch.object(colab_train.subprocess, "run", side_effect=fake_bad_zst):
+                    with self.assertRaisesRegex(RuntimeError, "bad zstd magic"):
+                        colab_train.download_one(item)
+
+                # Bad BINP magic raises RuntimeError
+                (data_dir / "sample.binpack.zst.part").unlink(missing_ok=True)
+
+                def fake_bad_binp(cmd, shell=False, capture_output=False, text=False, check=False):
+                    if shell:
+                        (data_dir / "sample.binpack.zst.part").write_bytes(b"\x28\xb5\x2f\xfd" + b"\x00" * 16)
+                        return subprocess.CompletedProcess(cmd, 0, "", "")
+                    Path(cmd[5]).unlink()
+                    Path(cmd[7]).write_bytes(b"NOPE" + b"\x00" * 20)
+                    return subprocess.CompletedProcess(cmd, 0)
+
+                with mock.patch.object(colab_train.subprocess, "run", side_effect=fake_bad_binp):
+                    with self.assertRaisesRegex(RuntimeError, "bad magic"):
+                        colab_train.download_one(item)
+
 
 if __name__ == "__main__":
     unittest.main()
